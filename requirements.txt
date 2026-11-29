@@ -6,6 +6,7 @@ cffi==1.16.0
 colorzero==2.0
 gpiozero==2.0
 jmespath==1.0.1
+moonshine-voice==0.1.6
 pycparser==2.21
 python-dateutil==2.8.2
 python-dotenv==1.0.0
