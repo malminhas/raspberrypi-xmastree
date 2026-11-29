@@ -6,3 +6,5 @@ vosk*
 *.txt
 *.gz
 *.mp3
+*.deb
+hailort.log
