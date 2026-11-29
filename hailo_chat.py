@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
 DEFAULT_HOST = "http://localhost:8000"
-DEFAULT_MODEL = "qwen2:1.5b"  # fastest: ~289 ms time to first token; good for the voice tree
+DEFAULT_MODEL = "qwen2:1.5b"  # smallest/fastest in the Hailo zoo; good for the voice tree
 DEFAULT_TIMEOUT = 300  # seconds; first request after start can be slow while the model loads
 
 
@@ -64,17 +64,31 @@ def _request(url: str, payload: Optional[dict] = None, timeout: float = DEFAULT_
         ) from e
 
 
+def _is_final(obj: dict) -> bool:
+    """True for the last message of a stream: chat ("done") or pull ("success")."""
+    return bool(obj.get("done")) or obj.get("status") == "success"
+
+
 def _iter_json_lines(resp) -> Iterator[dict]:
-    """Yield one JSON object per line from a streaming (NDJSON) response."""
+    """
+    Yield one JSON object per line from a streaming (NDJSON) response.
+
+    Raises HailoError if the stream ends before its final message, so a
+    dropped connection is never mistaken for a completed reply or download.
+    """
+    finished = False
     with resp:
         while True:
             try:
                 raw = resp.readline()
             except http.client.IncompleteRead:
                 # hailo-ollama sometimes closes a chunked stream without the
-                # terminating chunk; treat that as end-of-stream.
-                return
+                # terminating chunk. That's harmless once the final message
+                # has arrived; before that it means the connection dropped.
+                raw = b""
             if not raw:
+                if not finished:
+                    raise HailoError("Stream ended early (connection dropped?)")
                 return
             line = raw.decode("utf-8").strip()
             if not line:
@@ -85,6 +99,7 @@ def _iter_json_lines(resp) -> Iterator[dict]:
                 continue  # skip partial / non-JSON lines
             if "error" in obj:
                 raise HailoError(str(obj["error"]))
+            finished = finished or _is_final(obj)
             yield obj
 
 
@@ -247,6 +262,9 @@ def interactive(client: HailoClient, system: Optional[str], show_stats: bool) ->
         except HailoError as e:
             print(f"Error: {e}", file=sys.stderr)
             continue
+        except TimeoutError:
+            print(f"\nError: no response within {client.timeout:.0f}s", file=sys.stderr)
+            continue
         history += [{"role": "user", "content": prompt},
                     {"role": "assistant", "content": reply}]
 
@@ -264,7 +282,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--list", action="store_true", help="List available models and exit")
     p.add_argument("--pull", metavar="MODEL", help="Download a model and exit")
     p.add_argument("--stats", action="store_true", help="Print timing / tokens-per-second to stderr")
-    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="HTTP timeout in seconds")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Read timeout in seconds for chat/list (not used by --pull)")
     return p.parse_args(argv)
 
 
@@ -279,12 +297,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
 
         if args.pull:
+            status = ""
             for update in client.pull_model(args.pull):
                 status = update.get("status", "")
                 done, total = update.get("completed"), update.get("total")
                 pct = f" {100 * done / total:.0f}%" if done and total else ""
                 print(f"\r{status}{pct}".ljust(60), end="", flush=True)
-            print("\nDone.")
+            print()
+            if status != "success":
+                raise HailoError(f"Pull did not complete (last status: {status!r})")
+            print("Done.")
             return 0
 
         if args.prompt:
