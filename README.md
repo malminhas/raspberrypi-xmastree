@@ -4,13 +4,15 @@
 
 This repository contains experiments with PiHut's [3D Xmas Tree](https://thepihut.com/products/3d-xmas-tree-for-raspberry-pi). For detailed C4 style architecture documentation of the offline voice-controlled system, see [ARCHITECTURE.md](ARCHITECTURE.md). For development guidance, see [CLAUDE.md](CLAUDE.md).  See my Substack post [here](https://malm.substack.com/p/an-ai-christmas-carol) for more details on how the offline version was built.
 
-The project includes three main scripts:
+The project includes four main scripts:
 
 * **[`my-tree.py`](my-tree.py)**: A simple disco tree that gently pulses through different hues in a slow, colorful pattern. The LEDs [cycle through colors](https://media.giphy.com/media/1Q0XQeQE6fUTOgdEQn/giphy-downsized-large.gif) in a variable pattern that can't be changed.
 
 * **[`my-voice-tree.py`](my-voice-tree.py)**: A cloud-based voice-controlled tree that uses AWS Transcribe for speech recognition. You can change the lights by speaking commands like "christmas tree blue|red|green|white", "christmas tree phase" to cycle through LED hues, or "christmas tree disco" to revert to the disco pattern. The tree can also speak using "christmas tree speak" (plays the `speech.mp3` file) or "christmas tree generate" (plays the `speech.mp3` file). See it in action [here](https://youtu.be/YopBvuAIyBU).  Note that running this script over an extended period can be expensive.
 
 * **[`offline_voice_tree.py`](offline_voice_tree.py)**: A modern, **offline alternative** that runs entirely on the Raspberry Pi without any internet connectivity or AWS services. Uses [Vosk](https://alphacephei.com/vosk/models) for offline speech recognition and either [piper](https://github.com/OHF-Voice/piper1-gpl) or `pyttsx3` for local text-to-speech, so your festive light show works without requiring a network connection or incurring cloud charges unless you want to use the new `joke` or `flatter` commands. Perfect for standalone installations or when you want to avoid cloud dependencies.
+
+* **[`vision_voice_tree.py`](vision_voice_tree.py)**: The offline tree rebuilt for a **Raspberry Pi 5 with the AI HAT+ 2 (Hailo-10H) and a camera**. It uses [Moonshine](https://github.com/moonshine-ai/moonshine) for speech-to-text and text-to-speech. The Hailo runs the LLM for `joke` and `flatter`, and also runs YOLOv8 person detection on the camera: **when someone walks up, the tree switches to disco mode**. Voice commands work as in `offline_voice_tree.py`, and every event is logged to the terminal. See [vision_voice_tree.py](#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
 
 `my-tree.py`               |  `my-voice-tree.py`
 :-------------------------:|:-------------------------:
@@ -26,7 +28,13 @@ Here's the full set of kit you need to recreate both the disco and voice-control
 * **ReSpeaker USB Mic Array**: Available from Pimoroni [here](https://shop.pimoroni.com/products/respeaker-usb-mic-array) for £63.
 * **3.5mm jack connected speaker**: A cheap non-powered one is fine as we will plug it into the ReSpeaker unit for amplification. You can pick [one of these](https://www.amazon.co.uk/TRIXES-Portable-Travel-Speaker-iPhone/dp/B003TKTUUY) up on Amazon for under £10.
 
-Total price for the above kit is £153. You will also need a monitor, keyboard, mouse and associated cables for the Raspberry Pi.
+For [`vision_voice_tree.py`](vision_voice_tree.py) you also need:
+
+* **Raspberry Pi 5** (the AI HAT+ 2 needs the Pi 5's PCIe connector).
+* **Raspberry Pi AI HAT+ 2** (Hailo-10H accelerator). See [RaspberryPi_AI.md](RaspberryPi_AI.md) for setup.
+* **Raspberry Pi camera**, connected to a CSI port. Tested with Camera Module 3 (`imx708`).
+
+Total price for the original kit is £153. You will also need a monitor, keyboard, mouse and associated cables for the Raspberry Pi.
 
 ## Hardware Configuration
 
@@ -632,6 +640,10 @@ from hailo_chat import HailoClient
 client = HailoClient()  # defaults: http://localhost:8000, qwen2:1.5b
 for chunk in client.chat_stream([{"role": "user", "content": "Hi"}]):
     print(chunk, end="", flush=True)
+
+# keep_alive=0 unloads the model from the Hailo after the reply, freeing the
+# accelerator for another model such as camera object detection.
+reply = client.chat([{"role": "user", "content": "Hi"}], keep_alive=0)
 ```
 
 ---
@@ -723,6 +735,73 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 
 ---
 
+## vision_voice_tree.py - AI HAT+ 2, Moonshine and Camera
+
+[`vision_voice_tree.py`](vision_voice_tree.py) combines [`moonshine_chat.py`](moonshine_chat.py), [`hailo_chat.py`](hailo_chat.py) and the camera into one tree. It builds on `offline_voice_tree.py` and reuses its LED animations, so the light modes look the same.
+
+### Key Features
+- **Speech on the CPU with Moonshine.** Speech-to-text uses `small-streaming`, and text-to-speech uses the Piper voice `piper_en_US-lessac-medium`. Vosk, pyttsx3 and a separate Piper install aren't needed.
+- **Voice commands work as before.** Say "christmas tree <command>". Because Moonshine transcribes free speech, `generate` now speaks whatever follows it: "christmas tree generate merry christmas everyone".
+- **LLM on the Hailo-10H.** `joke` and `flatter` use `qwen2:1.5b` through `hailo-ollama`, which the script starts if it isn't already running. If the LLM can't be reached, the tree says a built-in line instead.
+- **Camera-triggered disco.** YOLOv8m runs on the Hailo at 5 frames per second, about 26 ms per frame. When a person comes into view the tree switches to disco. A voice command given while someone is still in view isn't overridden, and a new arrival triggers disco again.
+- **Everything is logged.** Each line has a timestamp and a tag:
+  ```
+  22:04:03 [camera] a person appeared (confidence 0.80)
+  22:04:03 [mode  ] red -> disco (camera: person appeared)
+  22:03:15 [hailo ] camera paused, Hailo handed to the LLM
+  22:03:26 [llm   ] reply in 11.2s: Tinsel twinkle, Christmas cheer shines bright.
+  22:03:26 [audio ] saying: Tinsel twinkle, Christmas cheer shines bright.
+  22:03:27 [hailo ] LLM done, camera resuming
+  ```
+
+### Installation
+
+1. Set up the AI HAT+ 2, `hailo-ollama` and a model as described in [AI Acceleration with the Hailo-10H](#ai-acceleration-with-the-hailo-10h-hailo_chatpy). This also installs the vision models under `/usr/share/hailo-models/`.
+2. Install Moonshine as described in [On-Device Speech with Moonshine](#on-device-speech-with-moonshine-moonshine_chatpy).
+3. Check that the camera is detected:
+   ```bash
+   rpicam-hello --list-cameras
+   ```
+   `picamera2` comes with Raspberry Pi OS. The virtualenv picks it up because it was created with `--system-site-packages`.
+
+### Usage
+
+```bash
+source ~/.virtualenvs/xmastree/bin/activate
+python vision_voice_tree.py                          # voice + camera + LLM
+python vision_voice_tree.py -v                       # also log detections every second
+python vision_voice_tree.py --no-camera              # voice and LLM only
+python vision_voice_tree.py --confidence 0.6 --absent-seconds 10
+python vision_voice_tree.py --voice kokoro_am_santa  # a different Moonshine voice
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-m`, `--stt-model` | `small-streaming` | Moonshine speech-to-text model |
+| `--voice`, `--speed` | `piper_en_US-lessac-medium` | Moonshine voice and speed |
+| `--llm-model`, `--llm-host` | `qwen2:1.5b`, `http://localhost:8000` | `hailo-ollama` model and server |
+| `--no-llm-autostart` | off | Don't start `hailo-ollama` automatically |
+| `--no-camera` | off | Turn off person detection |
+| `--hef` | `/usr/share/hailo-models/yolov8m_h10.hef` | Hailo detection model |
+| `--confidence` | `0.5` | Minimum confidence to count a detection as a person |
+| `--absent-seconds` | `5` | Time with nobody in view before a person counts as gone |
+| `--fps` | `5` | Detection rate |
+| `--brightness` | `0.1` | LED brightness |
+| `-v`, `--verbose` | off | Log the detection count every second |
+
+### Sharing the Hailo between the camera and the LLM
+
+The Hailo-10H serves only one process at a time. While `hailo-ollama` has a model loaded, opening the detection model fails with `HAILO_OUT_OF_PHYSICAL_DEVICES`, because HailoRT's multi-process service isn't installed. So the two take turns:
+
+1. The camera detector keeps the Hailo open and checks after each frame whether the LLM needs it.
+2. For a `joke` or `flatter`, the detector closes its model and pauses.
+3. The LLM is called with `keep_alive=0`, so `hailo-ollama` unloads the model as soon as the reply is done.
+4. The detector reopens its model (about 0.4 s) and carries on.
+
+The trade-off is speed. The LLM model has to reload for every request, so a joke takes **about 11–15 seconds**, and the camera is paused for that time. The tree sparkles while it thinks, and the microphone is muted while it is busy so it doesn't hear itself.
+
+---
+
 ## Run on Boot
 
 ### my-tree.py
@@ -783,23 +862,36 @@ Running the offline version at boot is simpler as it doesn't require network con
 
 The offline version is ideal for standalone installations where network connectivity cannot be guaranteed.
 
+### vision_voice_tree.py
+
+This also runs without a network once the Moonshine and Hailo models are downloaded. It starts `hailo-ollama` itself. Update `/etc/rc.local`:
+
+```bash
+. /home/pi/.virtualenvs/xmastree/bin/activate
+python /home/pi/Desktop/CODE/raspberrypi-xmastree/vision_voice_tree.py
+```
+
+Moonshine caches its models under the home directory of the user who first ran it (`~/.cache/moonshine_voice`). If `rc.local` runs as root, either run the script as that user (`sudo -u pi ...`) or let it download the models again for root.
+
 ---
 
 ## Comparison: Cloud vs Offline
 
-| Feature | my-voice-tree.py | offline_voice_tree.py |
-|---------|-----------------|----------------------|
-| Internet Required | ✅ Yes | ❌ No (optional for GreenPT only) |
-| Speech Recognition | AWS Transcribe | Vosk (local) |
-| Audio Playback | MP3 files | MP3 + pyttsx3/Piper TTS |
-| TTS Quality | N/A | pyttsx3 (basic) or Piper (high-quality neural) |
-| AI-Generated Content | ❌ No | ✅ Yes (joke/flatter via GreenPT [cloud] or Ollama [local]) |
-| LLM Options | N/A | GreenPT (cloud) or Ollama (fully local) |
-| Setup Complexity | Higher (AWS config) | Lower (model download) |
-| Cost | Pay-per-use AWS | Free (optional GreenPT API) or Free (Ollama local) |
-| Latency | Network dependent | Local (faster) |
-| Privacy | Audio sent to AWS | Fully local (Vosk + Ollama) or Hybrid (GreenPT) |
-| Best For | Cloud-enabled setups | Standalone/offline use with privacy options |
+| Feature | my-voice-tree.py | offline_voice_tree.py | vision_voice_tree.py |
+|---------|-----------------|----------------------|----------------------|
+| Hardware | Pi 4 or 5 | Pi 4 or 5 | Pi 5 + AI HAT+ 2 + camera |
+| Internet Required | ✅ Yes | ❌ No (optional for GreenPT only) | ❌ No (after model downloads) |
+| Speech Recognition | AWS Transcribe | Vosk (local, fixed grammar) | Moonshine (local, free speech) |
+| Audio Playback | MP3 files | MP3 + pyttsx3/Piper TTS | MP3 + Moonshine TTS (Piper/Kokoro voices) |
+| TTS Quality | N/A | pyttsx3 (basic) or Piper (high-quality neural) | Piper or Kokoro (neural) |
+| AI-Generated Content | ❌ No | ✅ Yes (joke/flatter via GreenPT [cloud] or Ollama [local]) | ✅ Yes (joke/flatter on the Hailo-10H) |
+| LLM Options | N/A | GreenPT (cloud) or Ollama (fully local) | `hailo-ollama` models (e.g. `qwen2:1.5b`) |
+| Camera | ❌ No | ❌ No | ✅ Person detection triggers disco |
+| Setup Complexity | Higher (AWS config) | Lower (model download) | Highest (HAT, camera, Hailo and Moonshine models) |
+| Cost | Pay-per-use AWS | Free (optional GreenPT API) or Free (Ollama local) | Free |
+| Latency | Network dependent | Local (faster) | Local; jokes take ~11–15 s while the LLM reloads |
+| Privacy | Audio sent to AWS | Fully local (Vosk + Ollama) or Hybrid (GreenPT) | Fully local |
+| Best For | Cloud-enabled setups | Standalone/offline use with privacy options | An interactive tree that reacts to people |
 
 ---
 
