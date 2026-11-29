@@ -636,6 +636,93 @@ for chunk in client.chat_stream([{"role": "user", "content": "Hi"}]):
 
 ---
 
+## On-Device Speech with Moonshine (moonshine_chat.py)
+
+[`moonshine_chat.py`](moonshine_chat.py) provides offline **speech-to-text** and **text-to-speech** using [Moonshine](https://github.com/moonshine-ai/moonshine). It's a reusable module plus a CLI for testing it. Everything runs on the Raspberry Pi with no internet connection, once the models have been downloaded.
+
+Compared with the current offline stack (Vosk and Piper/pyttsx3):
+- **Speech-to-text captures free speech.** Vosk is restricted to a fixed grammar. Moonshine shows text while you are still speaking and returns each finished line, so what was said can be passed to an LLM such as [`hailo_chat.py`](hailo_chat.py).
+- **Text-to-speech includes the Piper voices**, plus Kokoro and ZipVoice voices, one of which is `kokoro_am_santa`.
+- **Both use the ReSpeaker automatically** for microphone and speaker when it's connected, and fall back to the system default otherwise.
+
+### Key Features
+- `MoonshineListener`: streams speech from the microphone as finished lines of text, with `mute()` so the tree doesn't transcribe its own voice
+- `MoonshineSpeaker`: speaks text through the ReSpeaker, or saves it to a WAV file
+- CLI for checking both, including an `--echo` mode that repeats back whatever you say
+
+### Installation
+
+```bash
+(xmastree) $ pip install moonshine-voice
+```
+
+The first use of each speech model or voice downloads it to `~/.cache/moonshine_voice`, which takes a few seconds. Later runs load it from the cache in under a second.
+
+### Testing it
+
+```bash
+# 1. Check the ReSpeaker is detected for both input and output
+python moonshine_chat.py --list-devices
+
+# 2. Speech-to-text from a bundled sample file (no microphone needed)
+python moonshine_chat.py --file sample
+
+# 3. Text-to-speech through the speaker
+python moonshine_chat.py --say "Merry Christmas! I am your talking Christmas tree."
+python moonshine_chat.py --say "Ho ho ho! Have you been good this year?" -v kokoro_am_santa
+
+# 4. Live speech-to-text: speak and watch the text appear (CTRL-C to stop)
+python moonshine_chat.py
+
+# 5. Full round trip: it repeats back each sentence you say (stops after 60s)
+python moonshine_chat.py --echo -t 60
+```
+
+Other options:
+- `-m tiny-streaming` / `small-streaming` / `medium-streaming` chooses the speech-to-text model
+- `--once` prints one finished line and exits
+- `-v <voice>` and `--speed 1.2` choose the voice and how fast it speaks
+- `--say "..." --wav out.wav` saves the speech instead of playing it
+- `--list-voices` lists the voices
+- `-d` / `-o` choose the input and output devices
+
+### Performance on a Raspberry Pi 5
+
+Speech-to-text, measured on a 10-second sample:
+
+| Model | Transcription time ÷ audio length | Delay after speech ends (live) |
+|---|---|---|
+| `tiny-streaming` | 0.11 | ~110–180 ms |
+| `small-streaming` (default) | 0.25 | ~230–440 ms |
+| `medium-streaming` | 0.34 | ~340–640 ms |
+
+Text-to-speech:
+
+| Voice family | Synthesis time ÷ speech length | Notes |
+|---|---|---|
+| `piper_*` (default `piper_en_US-lessac-medium`) | ~0.14 | Fast and clear |
+| `kokoro_*` (e.g. `kokoro_am_santa`) | ~0.9 | More natural, but expect a pause before long replies |
+| `zipvoice_*` | ~2.9 | Too slow for live replies |
+
+Transcripts differ in capitalisation and punctuation ("Christmas Tree Red", "christmas tree red."). Lowercase them and strip punctuation before matching commands.
+
+The ReSpeaker cancels echoes of its own playback, so its microphone barely picks up the tree's voice. That's helpful for a voice assistant, but it means you can't test speech-to-text by playing audio through the ReSpeaker's own speaker. Speak to it yourself, or use `--file`.
+
+### Reuse from Python
+
+```python
+from moonshine_chat import MoonshineListener, MoonshineSpeaker
+
+with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
+    for text in ear.lines():          # blocks; yields each finished line
+        ear.mute(True)                # don't transcribe our own voice
+        mouth.say(f"You said: {text}")
+        ear.clear()
+        ear.mute(False)
+```
+
+---
+
 ## Run on Boot
 
 ### my-tree.py
