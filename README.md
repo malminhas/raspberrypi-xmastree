@@ -577,6 +577,65 @@ If no LLM provider is configured, the joke and flatter commands will print a war
 
 ---
 
+## AI Acceleration with the Hailo-10H (hailo_chat.py)
+
+[`hailo_chat.py`](hailo_chat.py) is a small command-line chat client and reusable Python client for running LLMs on a Raspberry Pi 5 with the **AI HAT+ 2 (Hailo-10H)** accelerator. It talks to the `hailo-ollama` server, which serves Hailo-compiled (`.hef`) models through an Ollama-style HTTP API. It uses only the Python standard library, so there is nothing to `pip install`.
+
+### Key Features
+- Streams responses token by token, in one-shot or interactive mode
+- Lists and downloads models from the Hailo model zoo (`--list`, `--pull`)
+- Optional timing stats: time to first token and total time (`--stats`)
+- `HailoClient` class that other scripts can import, such as the voice tree
+
+### Installation
+
+1. Install the Hailo-10H runtime and the GenAI model zoo, which provides the `hailo-ollama` server:
+   ```bash
+   sudo apt install hailo-h10-all
+   sudo apt install ./hailo_gen_ai_model_zoo_5.1.1_arm64.deb
+   ```
+
+2. Start the server (it listens on port 8000):
+   ```bash
+   hailo-ollama
+   ```
+
+3. List the available models and download one:
+   ```bash
+   python hailo_chat.py --list
+   python hailo_chat.py --pull qwen2:1.5b
+   ```
+   Models are 1.5–2GB and are saved under `/usr/share/hailo-ollama/models/`. A wired Ethernet connection is strongly recommended. A weak Wi-Fi link can make the download take hours.
+
+### Usage
+
+```bash
+# One-shot prompt
+python hailo_chat.py "Tell me a Christmas joke"
+
+# Interactive chat (commands: /reset, /model <name>, /quit)
+python hailo_chat.py
+
+# Choose a model and system prompt, and show timing stats
+python hailo_chat.py -m qwen2:1.5b -s "You are a festive Christmas tree." --stats
+```
+
+Available models: `qwen2:1.5b` (default and fastest), `qwen2.5-instruct:1.5b`, `qwen2.5-coder:1.5b`, `deepseek_r1_distill_qwen:1.5b` and `llama3.2:3b`.
+
+The first request after the server starts takes around 10 seconds while the model loads onto the accelerator. Later requests respond much faster.
+
+### Reuse from Python
+
+```python
+from hailo_chat import HailoClient
+
+client = HailoClient()  # defaults: http://localhost:8000, qwen2:1.5b
+for chunk in client.chat_stream([{"role": "user", "content": "Hi"}]):
+    print(chunk, end="", flush=True)
+```
+
+---
+
 ## Run on Boot
 
 ### my-tree.py
