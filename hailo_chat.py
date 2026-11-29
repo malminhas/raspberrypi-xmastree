@@ -141,14 +141,20 @@ class HailoClient:
         messages: list[dict],
         model: Optional[str] = None,
         options: Optional[dict] = None,
+        keep_alive: Optional[object] = None,
     ) -> Iterator[str]:
         """
         Send a chat and yield response text chunks as they arrive.
         After the generator finishes, timing info is in self.last_stats.
+
+        keep_alive=0 unloads the model from the Hailo once the reply is done,
+        freeing the device for other models (e.g. camera object detection).
         """
         payload = {"model": model or self.model, "messages": messages, "stream": True}
         if options:
             payload["options"] = options
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
 
         start = time.perf_counter()
         first_token_at = None
