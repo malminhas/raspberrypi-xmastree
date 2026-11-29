@@ -589,7 +589,7 @@ If no LLM provider is configured, the joke and flatter commands will print a war
 
 ### Installation
 
-1. Install the Hailo-10H runtime and the GenAI model zoo, which provides the `hailo-ollama` server:
+1. Install the Hailo-10H runtime (from the Raspberry Pi apt archive) and the GenAI model zoo package, downloaded separately from Hailo, which provides the `hailo-ollama` server:
    ```bash
    sudo apt install hailo-h10-all
    sudo apt install ./hailo_gen_ai_model_zoo_5.1.1_arm64.deb
@@ -605,7 +605,7 @@ If no LLM provider is configured, the joke and flatter commands will print a war
    python hailo_chat.py --list
    python hailo_chat.py --pull qwen2:1.5b
    ```
-   Models are 1.5–2GB and are saved under `/usr/share/hailo-ollama/models/`. A wired Ethernet connection is strongly recommended. A weak Wi-Fi link can make the download take hours.
+   Models are large (`qwen2:1.5b` is about 1.7GB, and `llama3.2:3b` is bigger) and are saved under `/usr/share/hailo-ollama/models/`. A wired Ethernet connection is strongly recommended. A weak Wi-Fi link can make the download take hours.
 
 ### Usage
 
@@ -622,7 +622,7 @@ python hailo_chat.py -m qwen2:1.5b -s "You are a festive Christmas tree." --stat
 
 Available models: `qwen2:1.5b` (default and fastest), `qwen2.5-instruct:1.5b`, `qwen2.5-coder:1.5b`, `deepseek_r1_distill_qwen:1.5b` and `llama3.2:3b`.
 
-The first request after the server starts takes around 10 seconds while the model loads onto the accelerator. Later requests respond much faster.
+The first request after the server starts takes around 10 seconds while the model loads onto the accelerator. After that, `qwen2:1.5b` returns its first token in about 0.3 seconds.
 
 ### Reuse from Python
 
