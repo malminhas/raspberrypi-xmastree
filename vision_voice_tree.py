@@ -207,6 +207,86 @@ class State:
 
 
 # -----------------------------------------------------------------------------
+# LED output
+# -----------------------------------------------------------------------------
+
+class BufferedTree:
+    """
+    Stands in for RGBXmasTree inside XmasTreeController.
+
+    tree.py sends the whole 25-LED frame every time a single LED changes, and
+    GPIO12/25 aren't hardware SPI pins, so gpiozero sends every bit from
+    Python. XmasTreeController sets each LED separately, 20 times a second:
+    about 520 full transfers a second, which used most of a CPU core even for
+    a solid colour. Here LED changes go into a buffer, and a thread sends the
+    buffer at most `fps` times a second, and only when it changed.
+    """
+
+    def __init__(self, tree: RGBXmasTree, fps: float = 20.0):
+        self.tree = tree
+        self._buffer = list(tree.value)
+        self._sent = None                # last frame sent to the LEDs
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._pixels = [_BufferedPixel(self, i) for i in range(len(tree))]
+        self._period = 1.0 / fps
+        self._thread = threading.Thread(target=self._send_loop, daemon=True, name="leds")
+        self._thread.start()
+
+    def __len__(self) -> int:
+        return len(self._pixels)
+
+    def __getitem__(self, index: int) -> "_BufferedPixel":
+        return self._pixels[index]
+
+    def _get(self, index: int):
+        return self._buffer[index]
+
+    def _set(self, index: int, rgb) -> None:
+        with self._lock:
+            self._buffer[index] = rgb
+
+    def _send_loop(self) -> None:
+        # Compare whole frames: the controller sets the star to the solid colour
+        # and straight back to white every frame, which isn't a real change.
+        while not self._closed.wait(self._period):
+            with self._lock:
+                frame = tuple(self._buffer)
+            if frame != self._sent:
+                self._sent = frame
+                try:
+                    self.tree.value = frame
+                except Exception:
+                    return             # GPIO closed during shutdown
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        self._thread.join(timeout=1.0)
+        try:
+            self.tree.off()
+            self.tree.close()
+        except Exception:
+            pass
+
+
+class _BufferedPixel:
+    def __init__(self, parent: BufferedTree, index: int):
+        self._parent, self._index = parent, index
+
+    @property
+    def color(self):
+        from colorzero import Color
+        return Color(*self._parent._get(self._index))
+
+    @color.setter
+    def color(self, c) -> None:
+        r, g, b = c
+        self._parent._set(self._index, (r, g, b))
+
+
+# -----------------------------------------------------------------------------
 # Face recognition and memory (OpenCV YuNet + SFace, on the CPU)
 # -----------------------------------------------------------------------------
 
@@ -1192,7 +1272,7 @@ def main() -> int:
             log("face", f"face recognition disabled: {e}")
     voice = VoiceRecognizer(state, listener, audio, memory)
 
-    tree = RGBXmasTree(brightness=args.brightness)
+    tree = BufferedTree(RGBXmasTree(brightness=args.brightness))
     led = XmasTreeController(tree, state)
     detector = None
     if models_ok:
