@@ -4,7 +4,7 @@ Notes on setting up a Raspberry Pi 5 for fully local AI: a large language model 
 
 - [`hailo_chat.py`](hailo_chat.py): LLM client for the Hailo-10H
 - [`moonshine_chat.py`](moonshine_chat.py): Moonshine speech-to-text and text-to-speech
-- [`vision_voice_tree.py`](vision_voice_tree.py): the tree that combines both with camera person detection on the Hailo (see [Part 5](#part-5-vision_voice_treepy-voice-llm-and-camera-together))
+- [`vision_voice_tree.py`](vision_voice_tree.py): the tree that combines both with camera person detection and face greetings on the CPU (see [Part 5](#part-5-vision_voice_treepy-voice-llm-and-camera-together))
 
 Everything below was set up and measured on the system in [Reference system](#reference-system).
 
@@ -14,17 +14,18 @@ Everything below was set up and measured on the system in [Reference system](#re
 
 The Pi 5 has two places to run AI models:
 
-- **The Hailo-10H on the AI HAT+ 2.** This is a dedicated AI accelerator (an *NPU*, or neural processing unit), not a graphics card (GPU). It only runs models compiled for it in Hailo's `.hef` format. Here it runs the LLM and the camera's person detector, taking turns (see [Part 5](#sharing-the-hailo-10h)).
-- **The Pi's Arm CPU (4 cores).** Moonshine runs here, using onnxruntime on the CPU.
+- **The Hailo-10H on the AI HAT+ 2.** This is a dedicated AI accelerator (an *NPU*, or neural processing unit), not a graphics card (GPU). It only runs models compiled for it in Hailo's `.hef` format. Here it runs only the LLM. The camera's person detector used to share it, which caused problems (see [Part 5](#sharing-the-hailo-10h-and-why-the-camera-moved-off-it)).
+- **The Pi's Arm CPU (4 cores).** Moonshine and the camera's vision models run here.
 
 | Component | Runs on | Software | Evidence |
 |---|---|---|---|
 | LLM (`qwen2:1.5b`) | **Hailo-10H** | `hailo-ollama` server → [`hailo_chat.py`](hailo_chat.py) | A 93-chunk, 11.8 s reply used **0.05 s** of server CPU and 0.16 s of client CPU |
-| Person detection (YOLOv8m) | **Hailo-10H** | `picamera2.devices.Hailo` + `/usr/share/hailo-models/yolov8m_h10.hef` | About **26 ms** per 640×640 frame |
+| Person detection (NanoDet-Plus) | **CPU** | OpenCV DNN + `vision_models/object_detection_nanodet_2022nov.onnx` | About **80 ms** per frame, 3 times a second |
+| Face recognition (YuNet + SFace) | **CPU** | OpenCV `FaceDetectorYN` + `FaceRecognizerSF` | About **65 ms** per check, twice a second |
 | Speech-to-text | **CPU** | Moonshine (`moonshine-voice`) → [`moonshine_chat.py`](moonshine_chat.py) | Transcribing 10 s of audio took 3.1 s and kept **about 3 of the 4 cores** busy |
 | Text-to-speech | **CPU** | Moonshine (Piper/Kokoro voices) → [`moonshine_chat.py`](moonshine_chat.py) | Synthesizing about 10 s of speech took 2.75 s and kept **about 2.2 cores** busy |
 | Microphone and speaker | ReSpeaker 4 Mic Array (USB) | `sounddevice` / PortAudio | |
-| Camera | Camera Module 3 (`imx708`, CSI) | `picamera2`; the ISP scales frames to the model's input size | |
+| Camera | Camera Module 3 (`imx708`, CSI) | `picamera2`, 1280×720 frames | |
 
 ```mermaid
 flowchart LR
@@ -33,13 +34,16 @@ flowchart LR
         STT["Moonshine STT<br/>MoonshineListener"]
         TTS["Moonshine TTS<br/>MoonshineSpeaker"]
         CLIENT["hailo_chat.py<br/>HailoClient"]
+        DET["NanoDet-Plus<br/>person detection"]
+        FACE["YuNet + SFace<br/>face recognition"]
     end
-    subgraph NPU["AI HAT+ 2: Hailo-10H NPU (one model at a time)"]
+    subgraph NPU["AI HAT+ 2: Hailo-10H NPU"]
         LLM["qwen2:1.5b<br/>(via hailo-ollama)"]
-        DET["YOLOv8m<br/>person detection"]
     end
     CAM[Camera] --> DET
+    CAM --> FACE
     DET -- person appeared --> LEDS[Tree LEDs: disco]
+    FACE -- "hello, Mal!" --> TTS
     STT -- text --> CLIENT
     CLIENT -- HTTP :8000 --> LLM
     LLM -- reply --> CLIENT
@@ -52,7 +56,7 @@ flowchart LR
 - **The Hailo can't run Moonshine's models.** It only runs models compiled to `.hef` with Hailo's Dataflow Compiler, and Moonshine doesn't publish a Hailo build.
 - **The startup warning is about a different chip.** onnxruntime prints `GPU device discovery failed … /sys/class/drm/card1/device/vendor` at startup. It's looking at the Pi's VideoCore graphics chip, not the Hailo, and can be ignored.
 
-The Hailo runtime *does* include a Whisper-based speech-to-text API (`hailo_platform.genai.Speech2Text`; see `/usr/lib/python3/dist-packages/hailo_tutorials/notebooks/HRT_5_Speech2Text_Tutorial.ipynb`). It hasn't been tried yet. Keeping speech on the CPU means it never has to wait for the accelerator, which is already shared between the LLM and the camera.
+The Hailo runtime *does* include a Whisper-based speech-to-text API (`hailo_platform.genai.Speech2Text`; see `/usr/lib/python3/dist-packages/hailo_tutorials/notebooks/HRT_5_Speech2Text_Tutorial.ipynb`). It hasn't been tried yet. Keeping speech on the CPU means it never has to wait for the accelerator, which the LLM keeps loaded.
 
 ---
 
@@ -337,14 +341,14 @@ Other options:
 - `MoonshineListener` hears "christmas tree <command>". Transcripts are lowercased and stripped of punctuation before matching, and common mishearings such as "Christmas three" are accepted.
 - `MoonshineSpeaker` speaks `generate`, `joke` and `flatter`. VLC still plays `speak` and `sing` MP3s through `plughw:N,0`.
 - `HailoClient` gets jokes and flattery from `qwen2:1.5b`.
-- A `PersonDetector` thread runs YOLOv8m on camera frames and switches the tree to disco when someone arrives.
-- Every change is logged with a timestamp and a tag: `[voice]`, `[mode]`, `[camera]`, `[hailo]`, `[llm]` or `[audio]`.
+- A `PersonDetector` thread runs NanoDet-Plus on camera frames (CPU) and switches the tree to disco when someone arrives. It also hands frames to `FaceGreeter`, which recognises faces with YuNet + SFace and says hello.
+- Every change is logged with a timestamp and a tag: `[voice]`, `[mode]`, `[camera]`, `[face]`, `[llm]` or `[audio]`.
 
 Usage and options are in the [README](README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
 
-### Person detection on the Hailo
+### Person detection on the Hailo (earlier version)
 
-`picamera2` ships a small Hailo wrapper (`picamera2.devices.Hailo`) that works with the Hailo-10H and HailoRT 5.1.1:
+The first version ran person detection on the Hailo. For reference, `picamera2` ships a small Hailo wrapper (`picamera2.devices.Hailo`) that works with the Hailo-10H and HailoRT 5.1.1:
 
 ```python
 from picamera2 import Picamera2
@@ -363,15 +367,15 @@ with Hailo("/usr/share/hailo-models/yolov8m_h10.hef") as hailo:
 
 The model has built-in NMS (non-maximum suppression), so the output is already a list of boxes for each of the 80 COCO classes. Only `*_h10.hef` files run on the Hailo-10H: `yolov8m_h10`, `yolov11m_h10`, `yolov8s_pose_h10`, `yolov8m_pose_h10`, `yolov5n_seg_h10` and `resnet_v1_50_h10`. The `_h8`/`_h8l` files are for the original AI HAT+.
 
-To stop the tree flickering between modes, the detector uses hysteresis. A person counts as arrived after 2 consecutive frames with a detection at or above the confidence threshold, and as gone after 5 s with none. Only an arrival changes the mode.
+The current version uses NanoDet-Plus on the CPU instead (about 80 ms per frame). To stop the tree flickering between modes, the detector uses hysteresis. A person counts as arrived after 2 consecutive frames with a detection at or above the confidence threshold, and as gone after 5 s with none. Only an arrival changes the mode.
 
-### Sharing the Hailo-10H
+### Sharing the Hailo-10H, and why the camera moved off it
 
 - **Only one process can use the Hailo at a time.** With `hailo-ollama` holding a model, `VDevice()` in another process fails with `HAILO_OUT_OF_PHYSICAL_DEVICES` (error 74). HailoRT's multi-process service (`hailort_service`) would let processes share the device, but `hailo-h10-all` doesn't install it.
 - **`hailo-ollama` keeps the model loaded after a reply.** Once it has answered one request, the Hailo stays busy until the server stops.
 - **`keep_alive: 0` frees the Hailo.** Sending this in the chat request, as with Ollama, makes `hailo-ollama` unload the model when the reply is done, and other processes can open the Hailo again. `HailoClient.chat_stream()` now takes a `keep_alive` argument for this. The request needs a `Content-Type: application/json` header, or `hailo-ollama` fails with "No suitable mapper found to deserialize the request body".
 
-The tree uses this to take turns. The detector holds the Hailo and checks after every frame whether the LLM has asked for it. When it has, the detector closes its model, waits for the LLM call (made with `keep_alive=0`) to finish, then reopens its model. If the Hailo is busy because another program left a model loaded, the detector logs it and retries every 2 s.
+The first version used this to take turns. The detector held the Hailo and checked after every frame whether the LLM had asked for it. When it had, the detector closed its model, waited for the LLM call (made with `keep_alive=0`) to finish, then reopened its model.
 
 | Measurement | Time |
 |---|---|
@@ -380,7 +384,14 @@ The tree uses this to take turns. The detector holds the Hailo and checks after 
 | LLM request when the model is already loaded | ~0.7 s |
 | LLM request with `keep_alive=0` (model reloads each time) | **11–14 s** |
 
-The model reload is what a joke costs in this design, and the camera is paused for that time. To get faster replies, install the multi-process service if Hailo ships it for the H10 (so both models can stay loaded), or run person detection on the CPU and leave the LLM loaded.
+That design had two problems, so person detection moved to the CPU:
+
+- **Slow jokes.** The model reload made every joke take 11–14 s, and the camera was paused for that time.
+- **Fragile HailoRT teardown.** Releasing the device while the tree was stopping sometimes aborted the process ("Lost communication with the server", "Resource deadlock avoided") or hung it (`HAILO_TIMEOUT`). Two things made it worse:
+  - **Signals.** A CTRL-C delivered to one of HailoRT's threads triggered these failures. Blocking SIGINT in every thread helped.
+  - **Leaving cleanup to the kernel.** Exiting without releasing the device left the Hailo-10H wedged ("Device disconnected" in `dmesg`) until a reboot. So did a run of failed teardowns.
+
+Now the tree never opens the Hailo itself. `hailo-ollama` keeps `qwen2:1.5b` loaded, the tree warms it up at startup, and jokes take about a second.
 
 ---
 
@@ -400,6 +411,6 @@ The model reload is what a joke costs in this design, and the camera is paused f
 ## Next steps
 
 - ~~Combine `MoonshineListener` → `HailoClient` → `MoonshineSpeaker` into a new voice-controlled tree.~~ Done in [`vision_voice_tree.py`](vision_voice_tree.py), with camera-triggered disco added.
-- Find out whether HailoRT's multi-process service is available for the Hailo-10H, so the LLM and the detector can both stay loaded and jokes become near-instant.
+- ~~Make jokes near-instant.~~ Done by moving person detection to the CPU, so the LLM stays loaded on the Hailo.
 - Pass free speech to the LLM ("christmas tree, what's your favourite carol?") now that Moonshine captures it.
 - Optionally benchmark Hailo's Whisper Speech2Text against Moonshine.

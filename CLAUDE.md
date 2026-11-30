@@ -196,7 +196,7 @@ Headless pulseaudio may need configuration (see README troubleshooting).
 
 - `offline_voice_tree.py`: Main application (offline voice control)
 - `my-voice-tree.py`: AWS cloud-based version (expensive)
-- `vision_voice_tree.py`: Pi 5 version: Moonshine STT/TTS, Hailo-10H LLM, camera person detection triggers disco (camera and LLM take turns on the Hailo; see RaspberryPi_AI.md Part 5)
+- `vision_voice_tree.py`: Pi 5 version: Moonshine STT/TTS, Hailo-10H LLM (only hailo-ollama opens the Hailo), CPU camera vision: NanoDet-Plus person detection triggers disco, YuNet + SFace face recognition greets people and remembers them in faces.json (see RaspberryPi_AI.md Part 5)
 - `my-tree.py`: Simple demo without voice control
 - `tree.py`: Hardware driver (RGBXmasTree class)
 - `requirements.txt`: Base Python dependencies (expand for offline/cloud versions)
