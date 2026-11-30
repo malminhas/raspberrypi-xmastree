@@ -20,11 +20,12 @@ The Pi 5 has two places to run AI models:
 | Component | Runs on | Software | Evidence |
 |---|---|---|---|
 | LLM (`qwen2:1.5b`) | **Hailo-10H** | `hailo-ollama` server → [`hailo_chat.py`](hailo_chat.py) | A 93-chunk, 11.8 s reply used **0.05 s** of server CPU and 0.16 s of client CPU |
-| Person detection (NanoDet-Plus) | **CPU** | OpenCV DNN + `vision_models/object_detection_nanodet_2022nov.onnx` | About **80 ms** per frame, 3 times a second |
-| Face recognition (YuNet + SFace) | **CPU** | OpenCV `FaceDetectorYN` + `FaceRecognizerSF` | About **65 ms** per check, twice a second |
+| Person detection (NanoDet-Plus) | **CPU** | OpenCV DNN + `vision_models/object_detection_nanodet_2022nov.onnx` | About **150 ms** of CPU per check (single-threaded), twice a second |
+| Face recognition (YuNet + SFace) | **CPU** | OpenCV `FaceDetectorYN` + `FaceRecognizerSF` | About **150 ms** of CPU per check, twice a second while someone is in view |
 | Speech-to-text | **CPU** | Moonshine (`moonshine-voice`) → [`moonshine_chat.py`](moonshine_chat.py) | Transcribing 10 s of audio took 3.1 s and kept **about 3 of the 4 cores** busy |
 | Text-to-speech | **CPU** | Moonshine (Piper/Kokoro voices) → [`moonshine_chat.py`](moonshine_chat.py) | Synthesizing about 10 s of speech took 2.75 s and kept **about 2.2 cores** busy |
-| Microphone and speaker | ReSpeaker 4 Mic Array (USB) | `sounddevice` / PortAudio | |
+| Microphone and speaker | ReSpeaker 4 Mic Array (USB) | Mic: `sounddevice` / PortAudio, straight from the device. Speaker: PipeWire, so the desktop volume applies (see [Audio routing](#audio-routing-and-the-desktop-volume)). | |
+| Tree LEDs | **CPU** | gpiozero software SPI on GPIO12/25 (`tree.py`), buffered by `BufferedTree` | At most one frame per animation step (20 a second), only when it changed |
 | Camera | Camera Module 3 (`imx708`, CSI) | `picamera2`, 1280×720 frames | |
 
 ```mermaid
@@ -167,7 +168,7 @@ A command-line chat client and reusable Python module for `hailo-ollama`. It use
 | Name | What it does |
 |---|---|
 | `HailoClient(host="http://localhost:8000", model="qwen2:1.5b", timeout=300)` | Client for one `hailo-ollama` server |
-| `client.chat_stream(messages, model=None, options=None)` | **Generator** that yields reply text as it arrives. Timings are in `client.last_stats` afterwards. |
+| `client.chat_stream(messages, model=None, options=None, keep_alive=None)` | **Generator** that yields reply text as it arrives. Timings are in `client.last_stats` afterwards. `keep_alive` sets how long `hailo-ollama` keeps the model on the Hailo afterwards: `-1` keeps it loaded, `0` unloads it straight away. |
 | `client.chat(messages, **kw) -> str` | Full reply as one string |
 | `client.ask(prompt, system=None, **kw) -> str` | One-shot question → answer |
 | `client.list_models() -> list[str]` | Models available for the Hailo-10H |
@@ -249,6 +250,14 @@ Voices produce 24 kHz audio. The ReSpeaker only plays 16 kHz, so Moonshine conve
 - `moonshine_chat.py` finds the ReSpeaker by name and uses it for both input and output (`hw:2,0` here), falling back to the system default.
 - **The ReSpeaker cancels echoes of its own playback.** Audio played through its speaker barely reaches its microphone, which helps the tree avoid transcribing itself. It also means you can't test speech-to-text by playing audio through the ReSpeaker's own speaker. Speak to it yourself, or use `--file`.
 
+### Audio routing and the desktop volume
+
+- **The ReSpeaker has no hardware volume control.** Its ALSA mixer only has channel maps, so `alsamixer` can't change the level.
+- **PipeWire's Pro Audio profile has no volume either.** The ReSpeaker was set to it, which is why the desktop slider snapped back to 100%. The **Analog Stereo Output + Analog Surround 5.1 Input** profile adds software volume, and its 6-channel input matches the ReSpeaker's. Commands are in the README's [troubleshooting](README.md#the-desktop-volume-slider-is-stuck-at-100). WirePlumber remembers the profile and default output across reboots.
+- **Programs that open the ReSpeaker directly bypass PipeWire**, and the slider doesn't affect them. So `vision_voice_tree.py` plays through PipeWire: the `pulse` device for Moonshine TTS, and VLC's `--aout=pulse` for MP3s.
+- **The microphone is still read directly.** Channel 0 of the ReSpeaker's capture is its processed, echo-cancelled mic. Recording through PipeWire would mix all 6 channels, including the raw mics and the playback reference, so the tree would hear itself. Through PipeWire the mic does sometimes catch the tree's own voice. The tree ignores lines heard within 1.5 s of it finishing speaking.
+- **When the tree is holding the mic open,** PipeWire can't create the ReSpeaker's input, and the ReSpeaker drops out of PortAudio's device list for other programs. Stop the tree before changing profiles.
+
 ---
 
 ## Part 4: `moonshine_chat.py`, the speech module
@@ -274,7 +283,7 @@ A reusable module plus a CLI for checking speech-to-text and text-to-speech on t
 
 | Name | What it does |
 |---|---|
-| `MoonshineSpeaker(voice="piper_en_US-lessac-medium", output_device=None, speed=None)` | Speaks with a Moonshine voice through the ReSpeaker's 3.5 mm jack if found, else the default output. A bad device raises `ValueError` straight away. |
+| `MoonshineSpeaker(voice="piper_en_US-lessac-medium", output_device=None, speed=None, volume=None)` | Speaks with a Moonshine voice through the ReSpeaker's 3.5 mm jack if found, else the default output. `output_device="pulse"` plays through PipeWire. `volume` is a gain (1.0 is normal, 0.5 half as loud). A bad device raises `ValueError` straight away. |
 | `speaker.start()` / `speaker.close()`, or `with MoonshineSpeaker() as mouth:` | Loads the voice (downloading it the first time) |
 | `mouth.say(text, wait=True)` | Speaks the text. Long text is split into sentences, and the first plays while the rest are synthesized. With `wait=False` it returns immediately. |
 | `mouth.wait()` / `mouth.is_talking()` / `mouth.stop_talking()` | Waits for speech to finish, checks whether it's still speaking, or cuts it off (about 0.08 s) |
@@ -318,7 +327,7 @@ Other options:
 - `-m <model>` chooses the speech-to-text model
 - `--once` prints one finished line and exits
 - `-t <seconds>` stops after that many seconds
-- `--speed 1.2` changes how fast it speaks
+- `--speed 1.2` changes how fast it speaks, and `--volume 0.5` how loud
 - `--say "…" --wav out.wav` saves the speech instead of playing it
 - `--list-voices` lists the voices
 - `-d` / `-o` choose the input and output devices
@@ -339,12 +348,31 @@ Other options:
 [`vision_voice_tree.py`](vision_voice_tree.py) is the tree suggested in the earlier next steps. It builds on `offline_voice_tree.py`, reusing its LED animations and command words:
 
 - `MoonshineListener` hears "christmas tree <command>". Transcripts are lowercased and stripped of punctuation before matching, and common mishearings such as "Christmas three" are accepted.
-- `MoonshineSpeaker` speaks `generate`, `joke` and `flatter`. VLC still plays `speak` and `sing` MP3s through `plughw:N,0`.
-- `HailoClient` gets jokes and flattery from `qwen2:1.5b`.
+- `MoonshineSpeaker` speaks `generate`, jokes, flattery and greetings. VLC plays the `speak` and `sing` MP3s. Both go through PipeWire when it's running (falling back to the ReSpeaker directly, `plughw:N,0` for VLC).
+- Jokes come from a bank of 38 proven Christmas puns. `HailoClient` gets flattery from `qwen2:1.5b`, prompted with a few example compliments. With `--jokes llm` it writes jokes too, but `qwen2:1.5b` couldn't manage the wordplay, even with bank jokes as examples.
+- The LLM is loaded at startup and kept loaded (`keep_alive: -1`). Without that, `hailo-ollama` appears to unload a model left idle for a few minutes, like Ollama, and the next request took about 12 s.
 - A `PersonDetector` thread runs NanoDet-Plus on camera frames (CPU) and switches the tree to disco when someone arrives. It also hands frames to `FaceGreeter`, which recognises faces with YuNet + SFace and says hello.
 - Every change is logged with a timestamp and a tag: `[voice]`, `[mode]`, `[camera]`, `[face]`, `[llm]` or `[audio]`.
 
 Usage and options are in the [README](README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
+
+### Which commands use the AI HAT+ 2
+
+Only the LLM runs on the Hailo-10H, so only commands that need generated text use it. Everything else, including speech recognition and all the camera work, runs on the CPU:
+
+| Command (after "christmas tree") | What does the work | Runs on |
+|---|---|---|
+| `flatter` | `qwen2:1.5b` via `hailo-ollama`, prompted with a few example compliments | **AI HAT+ 2 (Hailo-10H)** |
+| `joke` | The joke bank by default. With `--jokes llm`, `qwen2:1.5b` writes the joke, with 6 bank jokes as examples and a bank joke if its reply isn't usable. With `--jokes mix`, the LLM about a quarter of the time. | CPU by default; **AI HAT+ 2** with `--jokes llm` or `mix` |
+| colours (`red`, `green`, …), `disco`, `phase`, `gb` | LED animation code | CPU |
+| `speak`, `sing` | VLC plays an MP3 | CPU |
+| `generate <words>` | Moonshine text-to-speech | CPU |
+| `stop` (`be quiet`, `shush`, `enough`) | Stops the audio | CPU |
+| `my name is <name>`, `forget me` | Updates the face memory | CPU |
+| *(hearing every command)* | Moonshine speech-to-text | CPU |
+| *(walking into view: disco, greetings)* | NanoDet-Plus, YuNet + SFace, Moonshine text-to-speech | CPU |
+
+At startup the tree also sends one short request to load `qwen2:1.5b` onto the Hailo (about 10 s), so the first `flatter` is quick. With the default `--jokes bank`, `flatter` is the only command that uses the AI HAT. If `hailo-ollama` isn't running, `flatter` and LLM jokes fall back to built-in lines, and nothing else changes.
 
 ### Person detection on the Hailo (earlier version)
 
@@ -367,7 +395,7 @@ with Hailo("/usr/share/hailo-models/yolov8m_h10.hef") as hailo:
 
 The model has built-in NMS (non-maximum suppression), so the output is already a list of boxes for each of the 80 COCO classes. Only `*_h10.hef` files run on the Hailo-10H: `yolov8m_h10`, `yolov11m_h10`, `yolov8s_pose_h10`, `yolov8m_pose_h10`, `yolov5n_seg_h10` and `resnet_v1_50_h10`. The `_h8`/`_h8l` files are for the original AI HAT+.
 
-The current version uses NanoDet-Plus on the CPU instead (about 80 ms per frame). To stop the tree flickering between modes, the detector uses hysteresis. A person counts as arrived after 2 consecutive frames with a detection at or above the confidence threshold, and as gone after 5 s with none. Only an arrival changes the mode.
+The current version uses NanoDet-Plus on the CPU instead (about 150 ms of CPU per check). To stop the tree flickering between modes, the detector uses hysteresis. A person counts as arrived after 2 consecutive frames with a detection at or above the confidence threshold, and as gone after 5 s with none. Only an arrival changes the mode.
 
 ### Sharing the Hailo-10H, and why the camera moved off it
 
@@ -391,7 +419,19 @@ That design had two problems, so person detection moved to the CPU:
   - **Signals.** A CTRL-C delivered to one of HailoRT's threads triggered these failures. Blocking SIGINT in every thread helped.
   - **Leaving cleanup to the kernel.** Exiting without releasing the device left the Hailo-10H wedged ("Device disconnected" in `dmesg`) until a reboot. So did a run of failed teardowns.
 
-Now the tree never opens the Hailo itself. `hailo-ollama` keeps `qwen2:1.5b` loaded, the tree warms it up at startup, and jokes take about a second.
+Now the tree never opens the Hailo itself. `hailo-ollama` keeps `qwen2:1.5b` loaded, the tree warms it up at startup, and LLM replies take 2–3 s.
+
+### CPU budget
+
+With the camera on and nobody talking, the tree uses about 20% of the Pi (all 4 cores together), down from about 46%. Per-thread CPU times from `/proc/<pid>/task/*/stat`, matched against the order `main()` starts its threads, showed where the time went:
+
+| Finding | Fix |
+|---|---|
+| OpenCV's default thread pool spread each vision check over all 4 cores, costing about 210 ms of CPU per check against about 150 ms single-threaded. The camera was using about 1.5 cores. | `cv2.setNumThreads(1)`, people checked twice a second, faces twice a second only while someone is in view |
+| `tree.py` sends the whole 25-LED frame on every single-LED change, bit-banged from Python because GPIO12/25 aren't hardware SPI pins. The animation sets each LED separately 20 times a second: about 520 full transfers a second, even for a solid colour. | `BufferedTree` collects changes and sends at most one frame per animation step, only when the frame changed |
+| The animation sets the star to the solid colour and straight back to white every frame. | `BufferedTree` compares whole frames with the last one sent, not individual changes |
+
+Moonshine speech-to-text still uses up to about 3 cores while someone is speaking.
 
 ---
 

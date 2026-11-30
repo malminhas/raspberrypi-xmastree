@@ -641,9 +641,10 @@ client = HailoClient()  # defaults: http://localhost:8000, qwen2:1.5b
 for chunk in client.chat_stream([{"role": "user", "content": "Hi"}]):
     print(chunk, end="", flush=True)
 
-# keep_alive=0 unloads the model from the Hailo after the reply, freeing the
-# accelerator for another model such as camera object detection.
-reply = client.chat([{"role": "user", "content": "Hi"}], keep_alive=0)
+# keep_alive controls how long hailo-ollama keeps the model on the Hailo after
+# the reply: -1 keeps it loaded (fast replies), 0 unloads it straight away
+# (frees the accelerator for another program).
+reply = client.chat([{"role": "user", "content": "Hi"}], keep_alive=-1)
 ```
 
 ---
@@ -693,7 +694,7 @@ python moonshine_chat.py --echo -t 60
 Other options:
 - `-m tiny-streaming` / `small-streaming` / `medium-streaming` chooses the speech-to-text model
 - `--once` prints one finished line and exits
-- `-v <voice>` and `--speed 1.2` choose the voice and how fast it speaks
+- `-v <voice>`, `--speed 1.2` and `--volume 0.5` choose the voice, how fast it speaks and how loud (1.0 is normal)
 - `--say "..." --wav out.wav` saves the speech instead of playing it
 - `--list-voices` lists the voices
 - `-d` / `-o` choose the input and output devices
@@ -745,22 +746,29 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 - **Jokes from a joke bank.** `joke` tells one of 38 proven Christmas puns, instantly, and tells every one before any repeats. `qwen2:1.5b` turned out to be poor at jokes: it gets the question-and-punchline shape right, but the wordplay is missing ("What do you call a mistletoe that has been kissed? A kissy!"). Better prompting fixed the shape but not the humour. `--jokes llm` still asks the LLM, showing it 6 bank jokes as examples each time and telling a bank joke if the reply isn't a usable joke. `--jokes mix` asks the LLM about a quarter of the time.
 - **LLM on the Hailo-10H.** `flatter` uses `qwen2:1.5b` through `hailo-ollama`, which the script starts if it isn't already running. The tree loads the model at startup and keeps it loaded, so replies take 2–3 s. If the LLM can't be reached, the tree says a built-in line instead.
 - **Voice can interrupt the tree.** "christmas tree stop" (or "be quiet", "shush", "enough") stops the song or speech. During the song or `speak`, any other command also stops the audio and then runs, so "christmas tree red" stops the song and turns the tree red. While the tree is speaking (`generate`, `joke`, `flatter`), only "stop" works, because its own words may contain "Christmas tree". The mic stays on throughout, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out of it.
-- **Camera-triggered disco.** NanoDet-Plus, a small person detector from OpenCV's model collection, runs on the CPU 3 times a second, about 80 ms per check. When a person comes into view the tree switches to disco. It spots people from any side, including from behind, which face detection can't. A voice command given while someone is still in view isn't overridden, and a new arrival triggers disco again.
-- **Face recognition and greetings.** Twice a second the CPU looks for faces with OpenCV's YuNet and identifies them with SFace. The Hailo face models that are installed only run on the older Hailo-8L. When someone turns up after more than 60 s away, the tree says hello:
+- **Camera-triggered disco.** NanoDet-Plus, a small person detector from OpenCV's model collection, runs on the CPU twice a second, about 150 ms of CPU per check. When a person comes into view the tree switches to disco. It spots people from any side, including from behind, which face detection can't. A voice command given while someone is still in view isn't overridden, and a new arrival triggers disco again.
+- **Face recognition and greetings.** Twice a second while someone is in view (every 2 s otherwise, and at once when someone arrives), the CPU looks for faces with OpenCV's YuNet and identifies them with SFace. The Hailo face models that are installed only run on the older Hailo-8L. When someone turns up after more than 60 s away, the tree says hello:
   - **A new face** is saved as "visitor N" and greeted with "Hello! I don't think we've met...".
   - **A face it knows** gets a welcome back, by name if it has one: "Hello again, Mal!".
   - **"christmas tree my name is Mal"** names the face it saw most recently.
   - **"christmas tree forget me"** deletes that face.
 
+  Recognition is deliberately cautious, so one person isn't saved twice and nobody is greeted by the wrong name. A close call between two known faces gets a plain "Hello there!". A face that's neither clearly known nor clearly new waits for a clearer view. Faces too small to recognise reliably (far away, or in photos) are ignored. Each name is logged with exactly what was heard, so a misheard name is easy to spot. The thresholds are in [3b. Faces](#3b-faces).
+
   Faces are kept in `faces.json` as SFace fingerprints (128 numbers each), not photos. The file is in `.gitignore`. Delete it to forget everyone. The person and face models (about 43 MB) download to `vision_models/` the first time the tree runs.
+- **The desktop volume control works.** The tree plays speech and music through PipeWire, the Pi's audio system, so the desktop volume slider sets the overall level. `--volume` (music) and `--voice-volume` (speech) set levels relative to it. The microphone is still read straight from the ReSpeaker, which keeps its echo cancellation. Without PipeWire (for example when started as root at boot), the tree plays straight to the ReSpeaker instead. See [the volume slider stuck at 100%](#the-desktop-volume-slider-is-stuck-at-100) if the slider doesn't move.
+- **It ignores its own voice.** Anything heard within 1.5 s of the tree finishing speaking is ignored. Its greeting says "Christmas tree, my name is…", and it mustn't name itself.
+- **Light on the CPU.** About 20% of the Pi when nobody is talking, measured with the camera on. The vision models run single-threaded at modest rates. LED updates are buffered and sent at most 20 times a second, only when something changed. See [CPU use](#cpu-use).
 - **Everything is logged.** Each line has a timestamp and a tag:
   ```
   22:04:03 [camera] a person appeared (confidence 0.80)
   22:04:03 [mode  ] red -> disco (camera: person appeared)
   22:04:04 [face  ] recognised Mal (similarity 0.82, visit 3)
   22:04:04 [audio ] saying: Hello again, Mal!
-  22:05:10 [llm   ] reply in 1.1s: Tinsel twinkle, Christmas cheer shines bright.
-  22:05:10 [audio ] saying: Tinsel twinkle, Christmas cheer shines bright.
+  22:05:02 [voice ] heard "Christmas tree joke.", command: joke
+  22:05:02 [joke  ] from the joke bank (38 jokes)
+  22:05:02 [audio ] saying: What do snowmen call their children? Chill-dren!
+  22:05:20 [llm   ] reply in 2.4s: You're so stylish, the tinsel has started copying your outfit!
   ```
 
 ### Installation
@@ -816,12 +824,12 @@ There are three places a camera's AI model can run on a Raspberry Pi. This proje
 | Model format | IMX500 `.rpk` (converted with Sony's tools) | Hailo `.hef` (Hailo's Dataflow Compiler) | ONNX, TFLite, OpenCV and others |
 | Load on the Pi's CPU | Almost none | Light: grabbing frames and moving the results around | Heavy |
 | Works with | Any Pi, including a Pi Zero | Pi 5 only | Any Pi |
-| **In this project** | Not used. We have a Camera Module 3, which is an ordinary camera. | Not used for vision. The Hailo runs only the LLM. (An earlier version ran YOLOv8m person detection here, about 26 ms per frame.) | **Person detection:** NanoDet-Plus, about 80 ms, 3 times a second. It triggers disco. **Face recognition:** OpenCV YuNet + SFace, twice a second. It powers the greetings. |
+| **In this project** | Not used. We have a Camera Module 3, which is an ordinary camera. | Not used for vision. The Hailo runs only the LLM. (An earlier version ran YOLOv8m person detection here, about 26 ms per frame.) | **Person detection:** NanoDet-Plus, twice a second. It triggers disco. **Face recognition:** OpenCV YuNet + SFace, twice a second while someone is in view. It powers the greetings. Together they use roughly 0.4–0.6 of one core. |
 
 **Why the work is split like this:**
 
-- **The Hailo is kept for the LLM.** The Hailo-10H serves one process at a time, and `hailo-ollama` needs it. Person detection used to share it by handing it back and forth (see [Why the camera moved off the Hailo](#why-the-camera-moved-off-the-hailo)). Now only `hailo-ollama` uses it, so the LLM stays loaded and jokes come back in about a second.
-- **The vision models are small enough for the CPU.** NanoDet-Plus takes about 80 ms per check (YOLOX-s, a larger detector, took about 520 ms). YuNet and SFace take about 65 ms together. Moonshine speech-to-text needs about 3 of the 4 cores while you speak, so the camera uses modest rates.
+- **The Hailo is kept for the LLM.** The Hailo-10H serves one process at a time, and `hailo-ollama` needs it. Person detection used to share it by handing it back and forth (see [Why the camera moved off the Hailo](#why-the-camera-moved-off-the-hailo)). Now only `hailo-ollama` uses it, so the LLM stays loaded and replies take 2–3 s.
+- **The vision models are small enough for the CPU.** NanoDet-Plus and a face check each cost about 150 ms of CPU, single-threaded. (YOLOX-s, a larger detector, took several times longer.) Moonshine speech-to-text needs about 3 of the 4 cores while you speak, so the camera checks at modest rates, and OpenCV runs single-threaded: its default thread pool cost about 40% more CPU per check.
 - **Face models for the Hailo-10H exist but aren't used.** The face models installed with Raspberry Pi OS (`scrfd_2.5g_h8l`, `yolov5s_personface_h8l`) only run on the older Hailo-8L. Hailo's model zoo does publish Hailo-10H builds (`scrfd_2.5g`, `arcface_mobilefacenet`, including v5.1.0 builds for HailoRT 5.1), but running them would mean sharing the Hailo again.
 - **An AI Camera would take vision work off the Pi entirely.** Person detection would run on the sensor. Switching would mean swapping the camera and porting the detector to the IMX500's `.rpk` models.
 
@@ -830,7 +838,7 @@ There are three places a camera's AI model can run on a Raspberry Pi. This proje
 ```bash
 source ~/.virtualenvs/xmastree/bin/activate
 python vision_voice_tree.py                          # voice + camera + LLM
-python vision_voice_tree.py -v                       # also log detections every second
+python vision_voice_tree.py -v                       # also log people and face checks as they happen
 python vision_voice_tree.py --no-camera              # voice and LLM only
 python vision_voice_tree.py --confidence 0.6 --absent-seconds 10
 python vision_voice_tree.py --voice kokoro_am_santa  # a different Moonshine voice
@@ -840,20 +848,21 @@ python vision_voice_tree.py --voice kokoro_am_santa  # a different Moonshine voi
 |---|---|---|
 | `-m`, `--stt-model` | `small-streaming` | Moonshine speech-to-text model |
 | `--voice`, `--speed` | `piper_en_US-lessac-medium` | Moonshine voice and speed |
-| `--volume` | `$VLC_VOLUME`, else `75` | Music volume for `sing` and `speak`, 0–100. `local.env` may set `VLC_VOLUME`. |
-| `--voice-volume` | `100` | Speaking voice volume (`generate`, `joke`, `flatter`), 0–100 |
+| `--volume` | `$VLC_VOLUME`, else `75` | Music volume for `sing` and `speak`, 0–100, relative to the desktop volume. `local.env` may set `VLC_VOLUME`. |
+| `--voice-volume` | `100` | Speaking voice volume (`generate`, `joke`, `flatter`, greetings), 0–100 |
+| `--audio-out` | `auto` | `auto` plays through PipeWire when it's running and its default output is the ReSpeaker, so the desktop volume applies. Otherwise it plays straight to the ReSpeaker. `pipewire` insists on PipeWire; `direct` always plays straight to the ReSpeaker. |
 | `--llm-model`, `--llm-host` | `qwen2:1.5b`, `http://localhost:8000` | `hailo-ollama` model and server |
 | `--no-llm-autostart` | off | Don't start `hailo-ollama` automatically |
 | `--jokes` | `bank` | Where jokes come from: `bank` (instant, reliably funny), `mix` (mostly the bank, sometimes the LLM) or `llm` (the LLM, with the bank as examples and fallback) |
 | `--no-camera` | off | Turn off the camera (person detection and faces) |
 | `--confidence` | `0.5` | Minimum confidence to count a detection as a person |
 | `--absent-seconds` | `5` | Time with nobody in view before a person counts as gone |
-| `--fps` | `3` | Person checks per second |
+| `--fps` | `2` | Person checks per second |
 | `--brightness` | `0.1` | LED brightness |
 | `--no-faces` | off | Turn off face recognition and greetings |
 | `--face-memory` | `faces.json` | Where remembered faces are kept |
 | `--greet-after` | `60` | Seconds out of view before a face is greeted again |
-| `-v`, `--verbose` | off | Log the person count every second, and every face seen with its similarity score |
+| `-v`, `--verbose` | off | Log the person count every second, and every face check: the face matched, its similarity, the next-best match and the face's width |
 
 ### Why the camera moved off the Hailo
 
@@ -862,7 +871,18 @@ The first version ran YOLOv8m person detection on the Hailo-10H. The Hailo serve
 - **Slow jokes.** The LLM reloaded for every request, so a joke took 11–15 s.
 - **Fragile shutdown.** Closing HailoRT while the tree was stopping sometimes aborted the program ("Lost communication with the server") or hung it (`HAILO_TIMEOUT`). Twice it left the Hailo unusable ("Device disconnected" in `dmesg`) until the Pi was rebooted.
 
-Now the tree never opens the Hailo itself. `hailo-ollama` keeps the LLM loaded. The tree loads it at startup (`[llm] loading qwen2:1.5b onto the Hailo...`, about 10 s), and after that jokes take about a second.
+Now the tree never opens the Hailo itself. It loads the LLM at startup (`[llm] loading qwen2:1.5b onto the Hailo...`, about 10 s). It also asks `hailo-ollama` to keep the model loaded (`keep_alive: -1`): like Ollama, it otherwise appears to unload a model left idle for a few minutes, and the next request then takes about 12 s. After that, LLM replies take 2–3 s.
+
+### CPU use
+
+With the camera on and nobody talking, the tree uses about 20% of the Pi (all 4 cores together). Two fixes brought it down from about 46%:
+
+- **The vision models run single-threaded.** OpenCV's default thread pool spread each check over all 4 cores, and the threads spent much of that time waiting on each other: about 210 ms of CPU per check, against about 150 ms single-threaded. Checks also run less often: people twice a second, and faces twice a second only while someone is in view.
+- **LED updates are buffered.** `tree.py` sends the whole 25-LED frame every time one LED changes, and the LED pins (GPIO12/25) aren't the Pi's hardware SPI pins, so every bit is sent from Python. The animation sets each LED separately, 20 times a second, which came to about 520 full transfers a second, even for a solid colour. The tree now collects changes and sends at most one frame per animation step, and only when it changed: about 20 a second for disco, and none for a solid colour.
+
+Moonshine speech-to-text still uses up to about 3 cores while someone is speaking.
+
+To see what the camera costs on your Pi, compare `top` with `python vision_voice_tree.py` and with `--no-camera`.
 
 ### Testing
 
@@ -909,7 +929,14 @@ If it misses people or triggers on nothing, adjust the threshold with `--confide
 1. Face the camera from about 1–2 m away. Within a second or two the log shows `new face, remembered as visitor 1` and `greeting visitor 1`, and the tree says hello.
 2. Say **"christmas tree my name is <your name>"**. The log shows `visitor 1 is now called <name>`, and the tree says "Nice to meet you".
 3. Stay out of view for more than 60 s (or start with `--greet-after 10`), then come back. The tree says "Hello again, <name>!".
-4. With `-v`, every check logs the face it matched and its similarity. The same person usually scores 0.6–0.95. Anything below 0.36 counts as a stranger.
+4. With `-v`, every check logs the face it matched, its similarity, the next-best match and the face's width. The same person usually scores 0.6–0.95. The rules:
+   - **0.45 or more:** recognised. A new view is added to the face only at 0.5 or more.
+   - **Within 0.08 of the next-best face:** a close call, so the tree says a plain "Hello there!" with no name.
+   - **Between 0.30 and 0.45:** probably someone known at a bad angle. The tree waits for a clearer view instead of saving a duplicate.
+   - **Below 0.30:** a stranger. Saved as new after two sightings in a row.
+   - **Faces narrower than 70 pixels:** ignored. That covers people far away and faces in photos.
+
+   Each naming is logged with what was heard (`visitor 1 is now called Mal (heard: "mal")`), so a misheard name is easy to spot and fix.
 5. Say **"christmas tree forget me"** while in view. Your entry is removed from `faces.json`.
 
 #### 4. Voice commands
@@ -941,7 +968,8 @@ Each command should log `[voice] heard "..." command: ...`:
 |---|---|---|
 | LLM unavailable | `pkill hailo-ollama`, then `python vision_voice_tree.py --no-llm-autostart` and ask for a joke | `hailo-ollama not reachable`, then a built-in joke |
 | No camera | `python vision_voice_tree.py --no-camera` | Voice and jokes work, with no camera, disco trigger or greetings |
-| Volume | `python vision_voice_tree.py --volume 40 --voice-volume 50` | The startup summary shows `Volume : music 40%, voice 50%`, and the song and voice are quieter. The ReSpeaker has no hardware volume control, so `alsamixer` doesn't change anything. |
+| Volume | `python vision_voice_tree.py --volume 40 --voice-volume 50` | The startup summary shows `Volume : music 40%, voice 50%`, and the song and voice are quieter. |
+| Desktop volume | Move the desktop volume slider while the tree speaks or sings | The level follows the slider. The startup summary shows `Audio output : PipeWire -> ReSpeaker (desktop volume applies)`. The ReSpeaker has no hardware volume control, so `alsamixer` doesn't change anything. |
 | Clean exit | CTRL-C | `[main] stopping...`, the LEDs turn off and the prompt comes back |
 
 If something misbehaves, the log tag shows where to look: `[voice]` (Moonshine), `[camera]` (person detection), `[face]` (faces and greetings), `[llm]` (`hailo-ollama`), `[audio]` (TTS and VLC) or `[mode]` (LED mode changes).
@@ -1019,6 +1047,30 @@ python /home/pi/Desktop/CODE/raspberrypi-xmastree/vision_voice_tree.py
 
 Moonshine caches its models under the home directory of the user who first ran it (`~/.cache/moonshine_voice`). If `rc.local` runs as root, either run the script as that user (`sudo -u pi ...`) or let it download the models again for root.
 
+At boot, before anyone logs in, PipeWire usually isn't running, so the tree plays straight to the ReSpeaker (`Audio output : ... (direct)` in the startup summary) and the desktop volume doesn't apply. Set the levels with `--volume` and `--voice-volume` instead.
+
+### Troubleshooting vision_voice_tree.py
+
+#### The desktop volume slider is stuck at 100%
+
+The ReSpeaker was set to PipeWire's **Pro Audio** profile, which has no volume control. The ReSpeaker has no hardware volume either. Switch it to an analog profile and make it the default output. WirePlumber remembers both settings across reboots:
+
+```bash
+pactl set-card-profile alsa_card.usb-SEEED_ReSpeaker_4_Mic_Array__UAC1.0_-00 output:analog-stereo+input:analog-surround-51
+pactl set-default-sink alsa_output.usb-SEEED_ReSpeaker_4_Mic_Array__UAC1.0_-00.analog-stereo
+wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.6 && wpctl get-volume @DEFAULT_AUDIO_SINK@   # should stay at 0.60
+```
+
+Run this while the tree is stopped. If the tree has the microphone open, the ReSpeaker's input doesn't appear in PipeWire.
+
+#### Jokes or flattery say "hailo-ollama not reachable", or the Hailo errors
+
+Check `hailortcli fw-control identify` and `dmesg | grep -i hailo`. If `dmesg` shows `Device disconnected while opening device`, the Hailo-10H is stuck and only a reboot clears it. The camera code that caused this is gone (see [Why the camera moved off the Hailo](#why-the-camera-moved-off-the-hailo)).
+
+#### The tree greets someone by the wrong name
+
+Each naming is logged as `visitor N is now called <name> (heard: "...")`, so search the log for the name to see where it came from. To fix it, stand in view and say "christmas tree my name is <right name>", or "christmas tree forget me". To start again, stop the tree and delete `faces.json`.
+
 ---
 
 ## Comparison: Cloud vs Offline
@@ -1035,7 +1087,7 @@ Moonshine caches its models under the home directory of the user who first ran i
 | Camera | ❌ No | ❌ No | ✅ Person detection triggers disco; faces are greeted |
 | Setup Complexity | Higher (AWS config) | Lower (model download) | Highest (HAT, camera, Hailo and Moonshine models) |
 | Cost | Pay-per-use AWS | Free (optional GreenPT API) or Free (Ollama local) | Free |
-| Latency | Network dependent | Local (faster) | Local; jokes take about 1 s once the LLM has loaded |
+| Latency | Network dependent | Local (faster) | Local; jokes are instant (joke bank), flattery takes 2–3 s |
 | Privacy | Audio sent to AWS | Fully local (Vosk + Ollama) or Hybrid (GreenPT) | Fully local |
 | Best For | Cloud-enabled setups | Standalone/offline use with privacy options | An interactive tree that reacts to people |
 
