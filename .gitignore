@@ -8,3 +8,7 @@ vosk*
 *.mp3
 *.deb
 hailort.log
+faces.json
+faces.tmp
+vision_models/
+hailort.*.log

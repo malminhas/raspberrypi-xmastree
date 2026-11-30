@@ -275,8 +275,10 @@ class MoonshineSpeaker:
     """
 
     def __init__(self, voice: str = DEFAULT_VOICE, output_device: Device = None,
-                 speed: Optional[float] = None):
+                 speed: Optional[float] = None, volume: Optional[float] = None):
+        """volume is a playback gain: 1.0 is normal, 0.5 half as loud."""
         self.voice = voice
+        self.volume = volume
         _check_device(output_device, list_output_devices(), "output")
         self.output_device = (output_device if output_device is not None
                               else find_respeaker_output())
@@ -291,6 +293,8 @@ class MoonshineSpeaker:
             t0 = time.perf_counter()
             tts = (TextToSpeech().language(TTS_LANGUAGE).voice(self.voice)
                    .output_device(self.output_device))
+            if self.volume is not None:
+                tts.volume(self.volume)
             tts.load()
             self.load_seconds = time.perf_counter() - t0
             self._tts = tts
@@ -459,8 +463,8 @@ def _run_mic(model: str, device: Device, once: bool, timeout: Optional[float]) -
 
 
 def _run_say(text: str, voice: str, device: Device, speed: Optional[float],
-             wav: Optional[str]) -> int:
-    with MoonshineSpeaker(voice, device, speed) as mouth:
+             wav: Optional[str], volume: Optional[float] = None) -> int:
+    with MoonshineSpeaker(voice, device, speed, volume) as mouth:
         print(f"Voice: {voice} loaded in {mouth.load_seconds:.2f}s")
         if wav:
             t0 = time.perf_counter()
@@ -515,6 +519,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     tts.add_argument("-v", "--voice", default=DEFAULT_VOICE, help=f"Voice (default: {DEFAULT_VOICE})")
     tts.add_argument("-o", "--output-device", help="Output device index or name (default: ReSpeaker, else system default)")
     tts.add_argument("--speed", type=float, help="Speech speed multiplier, e.g. 0.9 or 1.2")
+    tts.add_argument("--volume", type=float, help="Speech volume gain, e.g. 0.5 (1.0 = normal)")
     tts.add_argument("--wav", metavar="PATH", help="With --say, save the speech to a WAV file instead of playing it")
     tts.add_argument("--list-voices", action="store_true", help="List English voices and exit")
     args = p.parse_args(argv)
@@ -538,7 +543,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         if args.say:
             return _run_say(args.say, args.voice, _parse_device(args.output_device),
-                            args.speed, args.wav)
+                            args.speed, args.wav, args.volume)
         if args.echo:
             return _run_echo(args.model, _parse_device(args.device), args.voice,
                              _parse_device(args.output_device), args.speed, args.timeout)

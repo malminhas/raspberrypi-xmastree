@@ -9,10 +9,13 @@ on-device AI stack:
 * **Speech-to-text and text-to-speech: Moonshine** (moonshine_chat.py), on the
   CPU. Replaces Vosk and pyttsx3/Piper.
 * **AI engine: the AI HAT+ 2 (Hailo-10H)**. It runs the LLM for "joke" and
-  "flatter" (qwen2 via hailo-ollama, see hailo_chat.py) and YOLOv8 person
-  detection on the camera.
-* **Camera trigger:** when a person comes into view, the tree switches to
-  disco mode.
+  "flatter" (qwen2 via hailo-ollama, see hailo_chat.py).
+* **Camera trigger:** NanoDet-Plus person detection on the CPU. When a person
+  comes into view, the tree switches to disco mode.
+* **Faces:** OpenCV YuNet + SFace on the CPU recognise faces. The tree
+  says hello whenever someone turns up, remembers new faces in faces.json
+  (fingerprints, not photos), and learns names from "christmas tree my
+  name is <name>". "christmas tree forget me" removes a face.
 
 Voice commands work as in offline_voice_tree.py: "christmas tree <command>",
 where <command> is a colour (red, green, blue, yellow, orange, purple, white,
@@ -20,18 +23,17 @@ pink, brown, black), disco, phase, gb, speak, sing, generate, joke or flatter.
 Moonshine transcribes free speech, so "christmas tree generate <any words>"
 now speaks those words (falling back to the default message).
 
-Sharing the Hailo
------------------
-The Hailo-10H serves one process at a time. Without HailoRT's multi-process
-service, hailo-ollama and this script can't both have it open. So the camera
-detector holds the Hailo until the LLM is needed. It then hands the Hailo over,
-and the LLM runs with keep_alive=0 so that hailo-ollama unloads the model
-afterwards. Then detection resumes. A joke takes about 11-15 s, mostly spent
-loading the model, and the camera pauses for that time. The terminal log shows
-each handover.
+Why the camera doesn't use the Hailo
+------------------------------------
+The Hailo-10H serves one process at a time, and hailo-ollama needs it for the
+LLM. Person detection used to share it by handing the Hailo back and forth,
+but every joke then reloaded the LLM (11-15 s), and closing HailoRT while the
+tree was stopping sometimes crashed or wedged the chip until a reboot. Now
+only hailo-ollama opens the Hailo, the LLM stays loaded, and after the first
+joke replies take about a second.
 
 Everything is logged to the terminal: what the mic heard, mode changes and why,
-people arriving and leaving, Hailo handovers and audio playback.
+people and faces arriving and leaving, LLM replies and audio playback.
 
 Run (with the xmastree virtualenv active):
     hailo-ollama &                      # optional: started automatically if needed
@@ -45,6 +47,7 @@ Stop with CTRL-C.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import random
@@ -54,7 +57,6 @@ import subprocess
 import threading
 import time
 import urllib.request
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -81,21 +83,59 @@ from moonshine_chat import (
     list_output_devices,
 )
 
-DEFAULT_HEF = "/usr/share/hailo-models/yolov8m_h10.hef"  # COCO YOLOv8m for the Hailo-10H
 DEFAULT_LLM = "qwen2:1.5b"
-COCO_PERSON = 0  # class index of "person" in the YOLO NMS output
 
 HARDCODED_JOKE = os.environ.get("JOKE_TEXT")  # same override as offline_voice_tree.py
 
 # Spoken if the LLM can't be reached, so the command still does something.
-FALLBACK_JOKES = [
-    "Why did the Christmas tree go to the barber? It needed a little trim.",
-    "What do you call an elf who sings? A wrapper.",
-    "Why are Christmas trees bad at knitting? They always drop their needles.",
+# Seed bank of proven Christmas jokes: (topic, joke). Each joke request shows
+# the LLM a random handful as examples, and a bank joke is told whenever the
+# LLM's reply isn't a usable joke.
+JOKE_BANK = [
+    ("snowmen", "What do snowmen eat for breakfast? Frosted Flakes!"),
+    ("snowmen", "What do snowmen call their children? Chill-dren!"),
+    ("snowmen", "Where do snowmen keep their money? In a snowbank!"),
+    ("snowmen", "What do snowmen wear on their heads? Ice caps!"),
+    ("snowmen", "What do you get if you cross a snowman with a vampire? Frostbite!"),
+    ("reindeer", "How does Rudolph know when Christmas is coming? He checks his calen-deer!"),
+    ("reindeer", "Why did Rudolph get a bad school report? He went down in history!"),
+    ("reindeer", "What is a reindeer's favourite party game? Hide and sleigh!"),
+    ("reindeer", "What do you call a reindeer with no eyes? No idea!"),
+    ("elves", "What do elves learn at school? The elf-abet!"),
+    ("elves", "What do elves do after school? Their gnome-work!"),
+    ("elves", "What do you call an elf who sings? A wrapper!"),
+    ("elves", "Why was the elf so sad? He had low elf-esteem!"),
+    ("Santa", "What do you call Santa when he stops moving? Santa Pause!"),
+    ("Santa", "Why does Santa have three gardens? So he can ho, ho, ho!"),
+    ("Santa", "What does Santa get if he's stuck in a chimney? Claus-trophobia!"),
+    ("Santa", "What do you call Santa's little helpers? Subordinate clauses!"),
+    ("Santa", "What do you call Santa when he's run out of money? Saint Nickel-less!"),
+    ("Santa", "What is Santa's favourite kind of music? Wrap music!"),
+    ("Christmas trees", "Why are Christmas trees so bad at knitting? They keep dropping their needles!"),
+    ("Christmas trees", "Why did the Christmas tree go to the barber? It needed a little trim!"),
+    ("Christmas trees", "What did the Christmas tree say to the bauble? Quit hanging around!"),
+    ("Christmas trees", "How do Christmas trees read their emails? They log on!"),
+    ("the turkey", "Why was the turkey in the pop group? It was the only one with drumsticks!"),
+    ("the turkey", "Why did the turkey say no to pudding? It was already stuffed!"),
+    ("presents", "What do you call people bragging about their chess sets at Christmas? Chess nuts boasting by an open fire!"),
+    ("angels", "What do angels say when they answer the phone? Halo!"),
+    ("mince pies", "Why did the mince pie go to the dentist? It needed a filling!"),
+    ("Christmas crackers", "What did one Christmas cracker say to the other? My pop is bigger than yours!"),
+    ("penguins", "What do penguins sing on Santa's birthday? Freeze a jolly good fellow!"),
+    ("gingerbread men", "What did the gingerbread man put on his bed? A cookie sheet!"),
+    ("sheep", "How do sheep say Merry Christmas? Fleece Navidad!"),
+    ("cats", "What do you call a cat on the beach at Christmas? Sandy Claws!"),
+    ("sharks", "Who delivers presents to baby sharks? Santa Jaws!"),
+    ("monkeys", "What do monkeys sing at Christmas? Jungle bells, jungle bells!"),
+    ("Christmas carols", "What is every parent's favourite Christmas carol? Silent Night!"),
+    ("tinsel", "Why did the tinsel go to school? To get a little brighter!"),
+    ("Christmas", "Why is Christmas like a day at the office? You do all the work and the man in the suit gets the credit!"),
 ]
 FALLBACK_FLATTERY = [
-    "You are so dazzling that my fairy lights are jealous.",
+    "You are so dazzling that my fairy lights have asked for your autograph.",
     "Frankly, you outshine my star, and I don't say that to just anyone.",
+    "If Santa had any sense, he'd put you at the top of the nice list and retire.",
+    "You're so brilliant, the reindeer navigate by you instead of Rudolph.",
 ]
 
 
@@ -149,12 +189,14 @@ class State:
                 log("mode", f"{self._mode} -> {mode} ({reason})")
                 self._mode = mode
 
-    def begin_audio(self, display_mode: str, reason: str) -> None:
+    def begin_audio(self, display_mode: Optional[str], reason: str) -> None:
+        """display_mode None keeps the current lights."""
         with self._lock:
             self.last_mode = self._mode
             self.audio_active = True
-            self._mode = display_mode
-            log("mode", f"{self.last_mode} -> {display_mode} ({reason})")
+            if display_mode is not None:
+                self._mode = display_mode
+                log("mode", f"{self.last_mode} -> {display_mode} ({reason})")
 
     def end_audio(self) -> None:
         with self._lock:
@@ -165,36 +207,280 @@ class State:
 
 
 # -----------------------------------------------------------------------------
-# Hailo-10H sharing between the camera detector and the LLM
+# Face recognition and memory (OpenCV YuNet + SFace, on the CPU)
 # -----------------------------------------------------------------------------
 
-class HailoArbiter:
-    """
-    Lets the person detector and the LLM take turns on the Hailo-10H.
+VISION_MODELS_DIR = Path(__file__).parent / "vision_models"
+PERSON_MODEL = "object_detection_nanodet_2022nov.onnx"
+VISION_MODEL_URLS = {
+    PERSON_MODEL:
+        "https://github.com/opencv/opencv_zoo/raw/main/models/object_detection_nanodet/object_detection_nanodet_2022nov.onnx",
+    "face_detection_yunet_2023mar.onnx":
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+    "face_recognition_sface_2021dec.onnx":
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+}
+SFACE_COSINE_THRESHOLD = 0.363   # OpenCV's recommended "same person" cut-off for SFace
 
-    The detector holds `lock` while its model is open and checks `llm_waiting`
-    after every frame. An LLM call sets `llm_waiting`, takes the lock once the
-    detector has closed its model, and clears `llm_waiting` when the reply has
-    arrived. The detector then reopens its model, which takes about 0.4 s.
-    """
 
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.llm_waiting = threading.Event()
-
-    @contextmanager
-    def for_llm(self):
-        self.llm_waiting.set()
+def ensure_vision_models(directory: Path = VISION_MODELS_DIR) -> bool:
+    """Download the OpenCV person and face models (~43 MB) on first use."""
+    directory.mkdir(exist_ok=True)
+    for name, url in VISION_MODEL_URLS.items():
+        path = directory / name
+        if path.exists() and path.stat().st_size > 0:
+            continue
+        log("camera", f"downloading {name}...")
         try:
-            with self.lock:
-                yield
-        finally:
-            self.llm_waiting.clear()
+            tmp = path.with_suffix(".part")
+            urllib.request.urlretrieve(url, tmp)
+            tmp.rename(path)
+        except Exception as e:
+            log("camera", f"could not download {name}: {e}")
+            return False
+    return True
+
+
+def _cosine(a, b) -> float:
+    import numpy as np
+    a, b = np.asarray(a, dtype=np.float32).ravel(), np.asarray(b, dtype=np.float32).ravel()
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+
+
+class FaceMemory:
+    """
+    The faces the tree has met, saved to a JSON file.
+
+    Each face keeps up to `max_embeddings` SFace fingerprints (128 numbers
+    each; no photos are stored), an optional name, and visit counts. Several
+    fingerprints per face help it recognise people from different angles.
+    """
+
+    def __init__(self, path: Path, threshold: float = SFACE_COSINE_THRESHOLD,
+                 max_embeddings: int = 10):
+        self.path = Path(path)
+        self.threshold = threshold
+        self.max_embeddings = max_embeddings
+        self._lock = threading.Lock()
+        self.faces: list[dict] = []
+        self.recent_id: Optional[int] = None    # face seen most recently...
+        self.recent_at = 0.0                    # ...and when (monotonic)
+        if self.path.exists():
+            try:
+                self.faces = json.loads(self.path.read_text()).get("faces", [])
+            except (OSError, ValueError) as e:
+                log("face", f"could not read {self.path.name} ({e}); starting with no faces")
+
+    def _save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"faces": self.faces}))
+        tmp.replace(self.path)
+
+    @staticmethod
+    def label(face: dict) -> str:
+        return face.get("name") or f"visitor {face['id']}"
+
+    def match(self, feature) -> tuple[Optional[dict], float]:
+        """Best-matching known face and its similarity, or (None, best) below threshold."""
+        with self._lock:
+            best, best_sim = None, -1.0
+            for face in self.faces:
+                sim = max(_cosine(feature, e) for e in face["embeddings"])
+                if sim > best_sim:
+                    best, best_sim = face, sim
+            return (best, best_sim) if best_sim >= self.threshold else (None, best_sim)
+
+    def enroll(self, feature) -> dict:
+        with self._lock:
+            face = {"id": max((f["id"] for f in self.faces), default=0) + 1, "name": None,
+                    "embeddings": [list(map(float, feature.ravel()))],
+                    "first_seen": time.strftime("%Y-%m-%d %H:%M:%S"), "visits": 0}
+            self.faces.append(face)
+            self._save()
+            return face
+
+    def seen(self, face: dict, feature, similarity: float, new_visit: bool) -> None:
+        """Record a sighting; keep the fingerprint if it adds a new angle."""
+        with self._lock:
+            self.recent_id, self.recent_at = face["id"], time.monotonic()
+            changed = False
+            if new_visit:
+                face["visits"] = face.get("visits", 0) + 1
+                face["last_visit"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                changed = True
+            if similarity < 0.6 and len(face["embeddings"]) < self.max_embeddings:
+                face["embeddings"].append(list(map(float, feature.ravel())))
+                changed = True
+            if changed:
+                self._save()
+
+    def recent_face(self, within: float = 30.0) -> Optional[dict]:
+        with self._lock:
+            if self.recent_id is None or time.monotonic() - self.recent_at > within:
+                return None
+            return next((f for f in self.faces if f["id"] == self.recent_id), None)
+
+    def set_name(self, face: dict, name: str) -> None:
+        with self._lock:
+            face["name"] = name
+            self._save()
+
+    def forget(self, face: dict) -> None:
+        with self._lock:
+            self.faces = [f for f in self.faces if f["id"] != face["id"]]
+            if self.recent_id == face["id"]:
+                self.recent_id = None
+            self._save()
+
+
+class FaceGreeter:
+    """
+    Finds faces in camera frames, recognises them, and says hello.
+
+    A face is greeted when it turns up after `greet_after` seconds out of
+    view (and the first time it is seen in a session). A face nobody has met
+    is only saved once it has been seen in two checks in a row, so blurry
+    one-off detections aren't remembered.
+    """
+
+    NEW_GREETING = ("Hello! I don't think we've met. Merry Christmas! "
+                    "If you'd like me to remember you, say: Christmas tree, my name is, "
+                    "and then your name.")
+    KNOWN_GREETINGS = ["Hello again, {name}!", "Welcome back, {name}! Merry Christmas!",
+                       "Hi {name}, lovely to see you again."]
+    UNNAMED_GREETING = "Hello again! I remember you, but I don't know your name yet."
+
+    def __init__(self, memory: FaceMemory, audio: "AudioController", greet_after: float,
+                 min_face_px: int = 50, verbose: bool = False):
+        import cv2
+        self.cv2 = cv2
+        self.memory = memory
+        self.audio = audio
+        self.greet_after = greet_after
+        self.min_face_px = min_face_px
+        self.verbose = verbose
+        self.size = (640, 360)
+        self.detector = cv2.FaceDetectorYN.create(
+            str(VISION_MODELS_DIR / "face_detection_yunet_2023mar.onnx"), "", self.size, 0.8)
+        self.recognizer = cv2.FaceRecognizerSF.create(
+            str(VISION_MODELS_DIR / "face_recognition_sface_2021dec.onnx"), "")
+        self._last_seen: dict[int, float] = {}   # face id -> monotonic time, this session
+        self._candidate = None                   # unknown face waiting for a 2nd sighting
+        self._candidate_at = 0.0
+
+    def process(self, frame_bgrx, now: float) -> None:
+        """frame_bgrx: picamera2 XRGB8888 array (BGRA byte order)."""
+        import numpy as np
+        cv2 = self.cv2
+        img = cv2.resize(np.ascontiguousarray(frame_bgrx[:, :, :3]), self.size)
+        _, faces = self.detector.detect(img)
+        if faces is None:
+            return
+        for f in faces:
+            if f[2] < self.min_face_px:          # too small (far away) to recognise
+                continue
+            feature = self.recognizer.feature(self.recognizer.alignCrop(img, f))
+            face, sim = self.memory.match(feature)
+            if self.verbose:
+                who = self.memory.label(face) if face else "unknown"
+                log("face", f"{who} (similarity {sim:.2f}, detection {f[-1]:.2f})")
+            if face is None:
+                self._unknown(feature, now)
+                continue
+            last = self._last_seen.get(face["id"])
+            new_visit = last is None or now - last > self.greet_after
+            self._last_seen[face["id"]] = now
+            self.memory.seen(face, feature, sim, new_visit)
+            if new_visit:
+                name = face.get("name")
+                log("face", f"recognised {self.memory.label(face)} (similarity {sim:.2f}, "
+                            f"visit {face.get('visits', 1)})")
+                text = (random.choice(self.KNOWN_GREETINGS).format(name=name) if name
+                        else self.UNNAMED_GREETING)
+                self._greet(face, text)
+
+    def _unknown(self, feature, now: float) -> None:
+        if (self._candidate is not None and now - self._candidate_at < 3.0
+                and _cosine(self._candidate, feature) >= self.memory.threshold):
+            self._candidate = None
+            face = self.memory.enroll(feature)
+            self._last_seen[face["id"]] = now
+            self.memory.seen(face, feature, 1.0, new_visit=True)
+            log("face", f"new face, remembered as {self.memory.label(face)} "
+                        f"({len(self.memory.faces)} faces in {self.memory.path.name})")
+            self._greet(face, self.NEW_GREETING)
+        else:
+            self._candidate, self._candidate_at = feature, now
+
+    def _greet(self, face: dict, text: str) -> None:
+        if self.audio.busy in MUSIC:
+            log("face", f"not greeting {self.memory.label(face)}: {self.audio.busy} is playing")
+            return
+        log("face", f"greeting {self.memory.label(face)}")
+        self.audio.request("greet", text)
 
 
 # -----------------------------------------------------------------------------
-# Camera person detection (YOLOv8 on the Hailo)
+# Person detection (NanoDet-Plus, on the CPU)
 # -----------------------------------------------------------------------------
+
+class NanoDetPersons:
+    """
+    NanoDet-Plus-m (COCO, 416x416 input) from opencv_zoo, run with OpenCV DNN.
+
+    About 80 ms per frame on a Pi 5 CPU (YOLOX-s took about 520 ms). It finds
+    people from any side, including from behind, which face detection can't.
+    """
+
+    SIZE = 416
+    STRIDES = (8, 16, 32)
+    REG_MAX = 7          # each box side is a distribution over 8 distance bins
+    MEAN = (103.53, 116.28, 123.675)   # BGR, as in opencv_zoo's NanoDet demo
+    STD = (57.375, 57.12, 58.395)
+
+    def __init__(self, path: Path):
+        import cv2
+        import numpy as np
+        self.cv2, self.np = cv2, np
+        self.net = cv2.dnn.readNet(str(path))
+        self.out_names = self.net.getUnconnectedOutLayersNames()
+        self.project = np.arange(self.REG_MAX + 1, dtype=np.float32)
+        self.centres = []
+        for s in self.STRIDES:
+            n = int(np.ceil(self.SIZE / s))
+            xv, yv = np.meshgrid(np.arange(n) * s, np.arange(n) * s)
+            self.centres.append(np.column_stack((xv.ravel() + 0.5 * (s - 1),
+                                                 yv.ravel() + 0.5 * (s - 1))))
+
+    def people(self, bgr, threshold: float = 0.5) -> list[float]:
+        """Confidence of each person in a BGR frame, after removing duplicate boxes."""
+        cv2, np = self.cv2, self.np
+        h, w = bgr.shape[:2]
+        scale = self.SIZE / max(h, w)
+        nh, nw = int(round(h * scale)), int(round(w * scale))
+        canvas = np.zeros((self.SIZE, self.SIZE, 3), np.float32)
+        canvas[:nh, :nw] = cv2.resize(bgr, (nw, nh))
+        canvas = (canvas - np.float32(self.MEAN)) / np.float32(self.STD)
+        self.net.setInput(cv2.dnn.blobFromImage(canvas))
+        outs = self.net.forward(self.out_names)            # (scores, boxes) per stride
+        boxes, scores = [], []
+        for stride, cls, reg, centres in zip(self.STRIDES, outs[0::2], outs[1::2], self.centres):
+            person = cls.reshape(-1, 80)[:, 0]             # COCO class 0 = person
+            keep = person >= threshold
+            if not keep.any():
+                continue
+            d = reg.reshape(-1, 4 * (self.REG_MAX + 1))[keep].reshape(-1, self.REG_MAX + 1)
+            d = np.exp(d - d.max(axis=1, keepdims=True))
+            d = ((d / d.sum(axis=1, keepdims=True)) @ self.project).reshape(-1, 4) * stride
+            c = centres[keep]                              # d = left, top, right, bottom
+            for (cx, cy), (l, t, r, b) in zip(c.tolist(), d.tolist()):
+                boxes.append([cx - l, cy - t, l + r, t + b])
+            scores.extend(person[keep].tolist())
+        if not boxes:
+            return []
+        keep_idx = cv2.dnn.NMSBoxes(boxes, scores, threshold, 0.5)
+        return [scores[i] for i in np.array(keep_idx).ravel()]
+
 
 class PersonDetector(threading.Thread):
     """
@@ -206,13 +492,19 @@ class PersonDetector(threading.Thread):
     command given while someone is in view still holds.
     """
 
-    def __init__(self, state: State, arbiter: HailoArbiter, hef: str,
-                 confidence: float, absent_seconds: float, fps: float,
-                 min_frames: int = 2, verbose: bool = False):
+    def __init__(self, state: State, confidence: float, absent_seconds: float, fps: float,
+                 min_frames: int = 2, verbose: bool = False,
+                 faces: Optional[FaceGreeter] = None,
+                 face_period_present: float = 0.25, face_period_idle: float = 1.0):
         super().__init__(daemon=True, name="camera")
+        self.faces = faces
+        # Faces are checked often while someone is in view (a new face needs
+        # two sightings in a row before it's greeted), and occasionally
+        # otherwise, in case the person detector misses someone.
+        self.face_period_present = face_period_present
+        self.face_period_idle = face_period_idle
+        self._face_due = 0.0
         self.state = state
-        self.arbiter = arbiter
-        self.hef = hef
         self.confidence = confidence
         self.absent_seconds = absent_seconds
         self.period = 1.0 / fps
@@ -232,56 +524,43 @@ class PersonDetector(threading.Thread):
     def run(self) -> None:
         try:
             from picamera2 import Picamera2
-            from picamera2.devices import Hailo
-            from hailo_platform import HEF
-        except ImportError as e:
-            log("camera", f"disabled: {e}")
-            return
-        try:
-            model_h, model_w, _ = HEF(self.hef).get_input_vstream_infos()[0].shape
+            model = NanoDetPersons(VISION_MODELS_DIR / PERSON_MODEL)
             self.cam = Picamera2()
-            # The "lores" stream is scaled to the model's input size by the ISP.
-            cfg = self.cam.create_preview_configuration(
-                main={"size": (1280, 720), "format": "XRGB8888"},
-                lores={"size": (model_w, model_h), "format": "RGB888"},
-                buffer_count=4)
-            self.cam.configure(cfg)
+            self.cam.configure(self.cam.create_preview_configuration(
+                main={"size": (1280, 720), "format": "XRGB8888"}, buffer_count=4))
             self.cam.start()
         except Exception as e:
-            log("camera", f"disabled: could not start camera: {e}")
+            log("camera", f"disabled: {e}")
             return
-        log("camera", f"watching for people with {Path(self.hef).stem} on the Hailo "
-                      f"(confidence >= {self.confidence}, {1 / self.period:.0f} fps)")
-
-        failures = 0
+        log("camera", f"watching for people with NanoDet-Plus on the CPU "
+                      f"(confidence >= {self.confidence}, {1 / self.period:.0f} checks/s)")
+        if self.faces:
+            log("face", f"watching for faces on the CPU ({1 / self.face_period_present:.0f} "
+                        f"checks/s with someone in view, {1 / self.face_period_idle:.0f}/s otherwise), "
+                        f"{len(self.faces.memory.faces)} faces remembered")
+        person_due = 0.0
         try:
             while not self.state.stop_event.is_set():
-                hailo = None
-                with self.arbiter.lock:
-                    try:
-                        hailo = Hailo(self.hef)
-                    except Exception as e:
-                        failures += 1
-                        if failures == 1 or failures % 15 == 0:
-                            log("hailo", f"camera can't open the Hailo ({e}). Is a model "
-                                         f"still loaded in hailo-ollama? Retrying...")
-                    if hailo is not None:
-                        if failures:
-                            log("hailo", "camera has the Hailo again")
-                        failures = 0
-                        try:
-                            self._detect_until_interrupted(hailo)
-                        finally:
-                            hailo.close()
-                if hailo is None:
-                    self.state.stop_event.wait(2.0)
+                t0 = time.monotonic()
+                check_person = t0 >= person_due
+                check_face = self.faces is not None and t0 >= self._face_due
+                if not (check_person or check_face):
+                    time.sleep(min(person_due, self._face_due) - t0)
                     continue
-                if self.arbiter.llm_waiting.is_set():
-                    log("hailo", "camera paused, Hailo handed to the LLM")
-                    while self.arbiter.llm_waiting.is_set() and not self.state.stop_event.is_set():
-                        time.sleep(0.1)
-                    if not self.state.stop_event.is_set():
-                        log("hailo", "LLM done, camera resuming")
+                frame = self.cam.capture_array("main")             # BGRA byte order
+                if check_person:
+                    person_due = t0 + self.period
+                    # On an arrival, _update() makes the face check due at once.
+                    self._update(model.people(self.np_bgr(frame), self.confidence),
+                                 time.monotonic())
+                    check_face = self.faces is not None and time.monotonic() >= self._face_due
+                if check_face:
+                    self._face_due = t0 + (self.face_period_present if self.present
+                                           else self.face_period_idle)
+                    try:
+                        self.faces.process(frame, time.monotonic())
+                    except Exception as e:
+                        log("face", f"error: {e}")
         except Exception as e:
             log("camera", f"stopped after an error: {e}")
         finally:
@@ -290,17 +569,12 @@ class PersonDetector(threading.Thread):
                 self.cam.close()
             except Exception:
                 pass
+            log("camera", "stopped")
 
-    def _detect_until_interrupted(self, hailo) -> None:
-        while not self.state.stop_event.is_set() and not self.arbiter.llm_waiting.is_set():
-            t0 = time.monotonic()
-            frame = self.cam.capture_array("lores")
-            detections = hailo.run(frame)[COCO_PERSON]   # rows of [y0, x0, y1, x1, score]
-            scores = [float(d[4]) for d in detections if d[4] >= self.confidence]
-            self._update(scores, time.monotonic())
-            delay = self.period - (time.monotonic() - t0)
-            if delay > 0:
-                time.sleep(delay)
+    @staticmethod
+    def np_bgr(frame):
+        import numpy as np
+        return np.ascontiguousarray(frame[:, :, :3])
 
     # -- presence tracking -------------------------------------------------- #
 
@@ -320,6 +594,7 @@ class PersonDetector(threading.Thread):
                     who = "a person" if n == 1 else f"{n} people"
                     log("camera", f"{who} appeared (confidence {max(scores):.2f})")
                     self.state.set_mode("disco", "camera: person appeared")
+                    self._face_due = 0.0          # look for a face straight away
                 return
         else:
             self._seen_streak = 0
@@ -345,13 +620,29 @@ class PersonDetector(threading.Thread):
 # LLM on the Hailo
 # -----------------------------------------------------------------------------
 
-SYSTEM_PROMPT = ("You are a cheerful talking Christmas tree. Reply with plain spoken "
-                 "text only: one to three short sentences, no lists, no emoji, no "
-                 "stage directions, no quotation marks.")
+# A model as small as qwen2:1.5b copies patterns rather than following
+# abstract instructions, so jokes and flattery are asked for "few-shot": a
+# handful of good examples are sent as earlier turns of the conversation, then
+# the real request on a new topic.
+JOKE_SYSTEM = ("You are a cheerful talking Christmas tree who tells short, family-friendly "
+               "Christmas jokes. Every joke is a pun in two parts: a question, then a short "
+               "punchline that plays on a word. Reply with the joke only, on one line.")
+JOKE_SHOTS = 6        # bank jokes shown as examples per request
+JOKE_TOPICS = sorted({t for t, _ in JOKE_BANK} | {
+    "carol singers", "Christmas pudding", "stockings", "Santa's sleigh", "snowflakes",
+    "baubles", "chimneys", "mistletoe", "the North Pole", "sprouts"})
 
-JOKE_STYLES = ["pun", "one-liner", "knock-knock joke", "riddle", "silly joke"]
-JOKE_TOPICS = ["Christmas trees", "Santa", "reindeer", "elves", "snowmen",
-               "Christmas presents", "mince pies", "Christmas crackers", "tinsel"]
+FLATTERY_SYSTEM = ("You are a cheerful talking Christmas tree who pays people absurdly "
+                   "over-the-top, funny compliments with a Christmas twist. Reply with one or "
+                   "two short sentences only.")
+FLATTERY_EXAMPLES = [
+    ("my smile", "Your smile is so bright, I've had to ask the fairy lights to take the night off!"),
+    ("my style", "You're so stylish, the tinsel has started copying your outfit!"),
+    ("my kindness", "You're so kind, Santa has moved you to a special nice list he keeps just for you!"),
+]
+FLATTERY_TOPICS = ["my laugh", "my intelligence", "my taste in music", "my dancing",
+                   "my hair", "my energy", "my cooking", "my sense of humour",
+                   "my singing", "my wisdom"]
 
 
 def _clean_reply(text: str, max_words: int = 70) -> str:
@@ -371,8 +662,15 @@ def _clean_reply(text: str, max_words: int = 70) -> str:
 class TreeBrain:
     """Jokes and flattery from the LLM on the Hailo-10H, via hailo-ollama."""
 
-    def __init__(self, arbiter: HailoArbiter, model: str, host: str, autostart: bool):
-        self.arbiter = arbiter
+    # Like Ollama, hailo-ollama unloads an idle model after a few minutes, and
+    # reloading it takes ~11 s. -1 asks it to keep the model loaded indefinitely
+    # (the tree is the only user of the Hailo).
+    KEEP_ALIVE = -1
+
+    def __init__(self, model: str, host: str, autostart: bool, joke_source: str = "bank"):
+        # joke_source: "bank" (always a bank joke), "mix" (LLM a quarter of the
+        # time) or "llm" (LLM, with a bank joke if its reply isn't usable).
+        self.joke_source = joke_source
         self.client = HailoClient(host=host, model=model, timeout=120)
         self.model = model
         self.autostart = autostart
@@ -416,52 +714,93 @@ class TreeBrain:
                 self._server.kill()
             self._server = None
 
-    def ask(self, prompt: str) -> Optional[str]:
-        """Run one prompt on the Hailo, borrowing it from the camera; None on failure."""
-        with self.arbiter.for_llm():
-            log("llm", f"asking {self.model} on the Hailo (model loads first, ~10 s)...")
-            t0 = time.perf_counter()
-            try:
-                reply = "".join(self.client.chat_stream(
-                    build_messages(prompt, SYSTEM_PROMPT),
-                    options={"temperature": 0.9},
-                    keep_alive=0,   # unload afterwards so the camera can have the Hailo back
-                ))
-            except HailoError as e:
-                log("llm", f"failed: {e}")
-                return None
-        reply = _clean_reply(reply)
+    def warm_up(self) -> None:
+        """Load the model onto the Hailo now (~10 s), so the first joke is quick."""
+        log("llm", f"loading {self.model} onto the Hailo...")
+        t0 = time.perf_counter()
+        try:
+            self.client.chat([{"role": "user", "content": "Hi"}], options={"num_predict": 1},
+                             keep_alive=self.KEEP_ALIVE)
+            log("llm", f"{self.model} ready on the Hailo ({time.perf_counter() - t0:.1f}s)")
+        except HailoError as e:
+            log("llm", f"warm-up failed: {e}")
+
+    def ask(self, messages: list[dict], max_tokens: int = 60) -> Optional[str]:
+        """Run a chat on the Hailo; the cleaned reply, or None on failure."""
+        log("llm", f"asking {self.model} on the Hailo...")
+        t0 = time.perf_counter()
+        try:
+            reply = "".join(self.client.chat_stream(
+                messages, options={"temperature": 0.8, "num_predict": max_tokens},
+                keep_alive=self.KEEP_ALIVE))
+        except HailoError as e:
+            log("llm", f"failed: {e}")
+            return None
+        reply = _clean_reply(reply.split("\n")[0].strip())   # first line only
         log("llm", f"reply in {time.perf_counter() - t0:.1f}s: {reply}")
         return reply or None
 
     @staticmethod
-    def _avoid(previous: list[str]) -> str:
-        if not previous:
-            return ""
-        return " Do not repeat any of these: " + " | ".join(previous[-5:])
+    def _few_shot(system: str, examples: list[tuple[str, str]], ask: str, topic: str) -> list[dict]:
+        messages = [{"role": "system", "content": system}]
+        for t, answer in examples:
+            messages += [{"role": "user", "content": ask.format(topic=t)},
+                         {"role": "assistant", "content": answer}]
+        messages.append({"role": "user", "content": ask.format(topic=topic)})
+        return messages
 
     @staticmethod
     def _remember(previous: list[str], item: str) -> None:
         previous.append(item)
-        del previous[:-10]
+        del previous[:-60]            # longer than the bank: every joke before any repeat
+
+    def _good_joke(self, text: str) -> bool:
+        """A question, then a punchline, that hasn't been told recently.
+        Retelling a bank joke is fine: those are known to be funny."""
+        q, sep, punchline = text.partition("?")
+        if not sep or len(q.split()) < 4 or not punchline.strip() or len(text.split()) > 30:
+            return False
+        return text.lower() not in (k.lower() for k in self.previous_jokes)
 
     def joke(self) -> str:
         if HARDCODED_JOKE:
             return HARDCODED_JOKE
-        prompt = (f"Tell me one new, family-friendly {random.choice(JOKE_STYLES)} about "
-                  f"{random.choice(JOKE_TOPICS)}. Maximum 40 words."
-                  + self._avoid(self.previous_jokes))
-        reply = self.ask(prompt)
-        if not reply:
-            return random.choice(FALLBACK_JOKES)
-        self._remember(self.previous_jokes, reply)
-        return reply
+        if self.joke_source == "llm" or (self.joke_source == "mix" and random.random() < 0.25):
+            reply = self._llm_joke()
+            if reply:
+                return reply
+            log("llm", "falling back to a bank joke")
+        return self._bank_joke()
+
+    def _bank_joke(self) -> str:
+        """A bank joke not told yet (or, once all have been told, the least recent)."""
+        bank = [j for _, j in JOKE_BANK]
+        unused = [j for j in bank if j not in self.previous_jokes]
+        if not unused:                                     # all told: start a new round
+            self.previous_jokes.clear()
+            unused = bank
+        joke = random.choice(unused)
+        self._remember(self.previous_jokes, joke)
+        log("joke", f"from the joke bank ({len(bank)} jokes)")
+        return joke
+
+    def _llm_joke(self) -> Optional[str]:
+        for topic in random.sample(JOKE_TOPICS, 2):         # one retry on a bad reply
+            shots = random.sample([e for e in JOKE_BANK if e[0] != topic], JOKE_SHOTS)
+            reply = self.ask(self._few_shot(JOKE_SYSTEM, shots,
+                                            "Tell me a Christmas joke about {topic}.", topic))
+            if reply and self._good_joke(reply):
+                self._remember(self.previous_jokes, reply)
+                return reply
+            if reply:
+                log("llm", "not a usable joke")
+        return None
 
     def flattery(self) -> str:
-        prompt = ("Give me some humorous, absurdly over-the-top, effusive praise, as a "
-                  "Christmas tree would. Maximum 40 words." + self._avoid(self.previous_flattery))
-        reply = self.ask(prompt)
-        if not reply:
+        reply = self.ask(self._few_shot(FLATTERY_SYSTEM, random.sample(FLATTERY_EXAMPLES, len(FLATTERY_EXAMPLES)),
+                                        "Pay me a compliment about {topic}.",
+                                        random.choice(FLATTERY_TOPICS)), max_tokens=70)
+        if not reply or len(reply.split()) < 6 or reply in self.previous_flattery:
             return random.choice(FALLBACK_FLATTERY)
         self._remember(self.previous_flattery, reply)
         return reply
@@ -470,6 +809,31 @@ class TreeBrain:
 # -----------------------------------------------------------------------------
 # Audio: Moonshine TTS and VLC for MP3 files
 # -----------------------------------------------------------------------------
+
+PIPEWIRE = "pipewire"   # audio output through PipeWire, so the desktop volume applies
+
+
+def pipewire_ready() -> tuple[bool, str]:
+    """(ok, why): can we play through PipeWire and reach the ReSpeaker?
+
+    Needs a running PipeWire (pulse) server whose default output is the
+    ReSpeaker; otherwise the sound would go to HDMI. There's no PipeWire when
+    the tree runs as root from rc.local.
+    """
+    if not any(name == "pulse" for _, name in list_output_devices()):
+        return False, "no PipeWire/pulse audio device"
+    try:
+        out = subprocess.run(["pactl", "get-default-sink"], capture_output=True,
+                             text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"pactl failed ({e})"
+    sink = out.stdout.strip()
+    if out.returncode != 0 or not sink:
+        return False, "PipeWire is not running"
+    if "respeaker" not in sink.lower():
+        return False, f"default output is {sink}, not the ReSpeaker"
+    return True, sink
+
 
 def respeaker_alsa_device() -> str:
     """ALSA `plughw:N,0` for the ReSpeaker's output, or ALSA's default device."""
@@ -482,17 +846,21 @@ def respeaker_alsa_device() -> str:
     return "default"
 
 
-def play_file(path: str, alsa_device: str, duration: Optional[float] = None,
-              stop_event: Optional[threading.Event] = None) -> None:
-    """Play an MP3/WAV through VLC, for `duration` seconds or to the end."""
+def play_file(path: str, output: str, duration: Optional[float] = None,
+              stop_events: tuple[threading.Event, ...] = (), volume: int = 75) -> None:
+    """Play an MP3/WAV through VLC, for `duration` seconds, to the end, or until
+    any of `stop_events` is set. `output` is PIPEWIRE or an ALSA device."""
     import vlc
     if not os.path.isfile(path):
         log("audio", f"file not found, skipping: {path}")
         return
-    instance = vlc.Instance("--aout=alsa", f"--alsa-audio-device={alsa_device}", "--intf=dummy")
+    if output == PIPEWIRE:
+        instance = vlc.Instance("--aout=pulse", "--intf=dummy")
+    else:
+        instance = vlc.Instance("--aout=alsa", f"--alsa-audio-device={output}", "--intf=dummy")
     player = instance.media_player_new()
     player.set_media(instance.media_new(os.path.abspath(path)))
-    player.audio_set_volume(int(os.environ.get("VLC_VOLUME", 75)))
+    player.audio_set_volume(volume)
     try:
         player.play()
         deadline = time.monotonic() + duration if duration else None
@@ -500,11 +868,11 @@ def play_file(path: str, alsa_device: str, duration: Optional[float] = None,
         while player.get_state() not in (vlc.State.Ended, vlc.State.Error):
             if deadline and time.monotonic() >= deadline:
                 break
-            if stop_event is not None and stop_event.is_set():
+            if any(e.is_set() for e in stop_events):
                 break
             time.sleep(0.1)
         if player.get_state() == vlc.State.Error:
-            log("audio", f"VLC could not play {path} on {alsa_device}")
+            log("audio", f"VLC could not play {path} on {output}")
     finally:
         player.stop()
         player.release()
@@ -515,26 +883,43 @@ class AudioController(threading.Thread):
     """
     Runs audio requests one at a time: TTS, MP3 playback and LLM replies.
 
-    The microphone is muted while the tree is busy, so it doesn't hear itself
-    or the music. The LEDs sparkle while a joke or flattery is being thought
-    up and spoken, and switch off for the other audio, as in
+    The microphone stays on so that "christmas tree stop" (or another
+    command, see VoiceRecognizer) can interrupt. The ReSpeaker's echo
+    cancellation keeps most of the tree's own audio out of the mic. The LEDs
+    sparkle during the song and while a joke or flattery is being thought up
+    and spoken. They switch off for speak and generate, as in
     offline_voice_tree.py.
     """
 
     def __init__(self, state: State, speaker: MoonshineSpeaker, brain: TreeBrain,
-                 alsa_device: str):
+                 output: str, music_volume: int = 75):
         super().__init__(daemon=True, name="audio")
         self.state = state
         self.speaker = speaker
         self.brain = brain
-        self.alsa_device = alsa_device
-        self.listener: Optional[MoonshineListener] = None
+        self.output = output
+        self.music_volume = music_volume
         self.requests: "queue.Queue[tuple[str, str]]" = queue.Queue()
+        self.busy: Optional[str] = None       # kind of audio running now, if any
+        self.quiet_since = 0.0                # monotonic time the last audio ended
+        self.interrupt = threading.Event()
 
     def request(self, kind: str, text: str = "") -> None:
         self.requests.put((kind, text))
 
+    def stop_current(self, reason: str) -> bool:
+        """Cut off the song or speech now. Returns False if nothing was playing."""
+        if self.busy is None:
+            return False
+        log("audio", f"stopping {self.busy} ({reason})")
+        self.interrupt.set()
+        self.speaker.stop_talking()
+        return True
+
     def _say(self, text: str) -> None:
+        if self.interrupt.is_set():           # stopped while the LLM was thinking
+            log("audio", f"not saying (stopped): {text}")
+            return
         log("audio", f"saying: {text}")
         self.speaker.say(text)
 
@@ -544,20 +929,24 @@ class AudioController(threading.Thread):
                 kind, text = self.requests.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if self.listener:
-                self.listener.mute(True)
-            display = "sparkle" if kind in ("joke", "flatter") else "idle"
-            self.state.begin_audio(display, f"{kind}; mic muted")
+            self.interrupt.clear()
+            self.busy = kind
+            display = ("sparkle" if kind in ("sing", "joke", "flatter")
+                       else None if kind == "greet" else "idle")
+            self.state.begin_audio(display, kind)
+            stops = (self.state.stop_event, self.interrupt)
             try:
                 if kind == "speak":
                     log("audio", f"playing {Path(SPEECH_MP3_PATH).name} ({DEFAULT_SPEECH_DURATION}s)")
-                    play_file(SPEECH_MP3_PATH, self.alsa_device, DEFAULT_SPEECH_DURATION,
-                              self.state.stop_event)
+                    play_file(SPEECH_MP3_PATH, self.output, DEFAULT_SPEECH_DURATION, stops,
+                              self.music_volume)
                 elif kind == "sing":
                     log("audio", f"playing {Path(SING_MP3_PATH).name}")
-                    play_file(SING_MP3_PATH, self.alsa_device, None, self.state.stop_event)
+                    play_file(SING_MP3_PATH, self.output, None, stops, self.music_volume)
                 elif kind == "generate":
                     self._say(text or DEFAULT_GENERATE_TEXT)
+                elif kind == "greet":
+                    self._say(text)
                 elif kind == "joke":
                     self._say(self.brain.joke())
                 elif kind == "flatter":
@@ -565,12 +954,10 @@ class AudioController(threading.Thread):
             except Exception as e:
                 log("audio", f"{kind} failed: {e}")
             finally:
+                self.busy = None
+                self.quiet_since = time.monotonic()
                 if not self.state.stop_event.is_set():
                     self.state.end_audio()
-                if self.listener:
-                    self.listener.clear()
-                    self.listener.mute(False)
-                log("voice", "listening")
 
 
 # -----------------------------------------------------------------------------
@@ -579,6 +966,9 @@ class AudioController(threading.Thread):
 
 AUDIO_COMMANDS = ["speak", "sing", "generate", "joke", "flatter"]
 LIGHT_COMMANDS = ["disco", "phase", "gb"]
+CONTROL_COMMANDS = ["stop"]
+FACE_COMMANDS = ["name", "forget"]   # "my name is <name>", "forget me"
+MUSIC = ("speak", "sing")              # audio files: any command interrupts them
 
 # Words Moonshine tends to hear in place of the command words.
 ALIASES = {
@@ -587,6 +977,10 @@ ALIASES = {
     "faze": "phase", "phases": "phase", "say": "generate",
     "g b": "gb", "gee bee": "gb", "great britain": "gb", "union jack": "gb",
     "sing a song": "sing", "grey": "white", "gray": "white", "read": "red",
+    "be quiet": "stop", "quiet": "stop", "shush": "stop", "shh": "stop",
+    "enough": "stop", "stop it": "stop", "stop singing": "stop", "shut up": "stop",
+    "my name is": "name", "my name's": "name", "call me": "name",
+    "forget me": "forget", "forget my face": "forget",
 }
 
 WAKE = re.compile(r"\bchristmas\s*(?:tree|trees|three)\b\s*(.*)")
@@ -604,21 +998,33 @@ def parse_command(after_wake: str) -> tuple[Optional[str], str]:
         phrase = " ".join(words[:n])
         if len(words) >= n and phrase in ALIASES:
             return ALIASES[phrase], " ".join(words[n:])
-    if words and words[0] in SUPPORTED_COLOURS + LIGHT_COMMANDS + AUDIO_COMMANDS:
+    if words and words[0] in SUPPORTED_COLOURS + LIGHT_COMMANDS + AUDIO_COMMANDS + CONTROL_COMMANDS:
         return words[0], " ".join(words[1:])
     return None, after_wake
 
 
 class VoiceRecognizer(threading.Thread):
-    """Reads finished lines from Moonshine and acts on "christmas tree <command>"."""
+    """
+    Reads finished lines from Moonshine and acts on "christmas tree <command>".
+
+    While audio is playing:
+      * "christmas tree stop" (be quiet, shush, enough...) cuts it off.
+      * During the song or speak, any other command also cuts it off, then runs.
+      * While the tree is talking (generate, joke, flatter) only "stop" works,
+        since its own words may contain "Christmas tree".
+    """
 
     WAKE_MEMORY_S = 4.0   # "Christmas tree." ... "Red." may arrive as two lines
 
-    def __init__(self, state: State, listener: MoonshineListener, audio: AudioController):
+    ECHO_GUARD_S = 1.5    # lines finishing this soon after the tree spoke are probably its own voice
+
+    def __init__(self, state: State, listener: MoonshineListener, audio: AudioController,
+                 memory: Optional[FaceMemory] = None):
         super().__init__(daemon=True, name="voice")
         self.state = state
         self.listener = listener
         self.audio = audio
+        self.memory = memory
         self._woken_at = 0.0
 
     def run(self) -> None:
@@ -628,6 +1034,9 @@ class VoiceRecognizer(threading.Thread):
                 self.handle(text)
 
     def handle(self, raw: str) -> None:
+        if self.audio.busy is None and time.monotonic() - self.audio.quiet_since < self.ECHO_GUARD_S:
+            log("voice", f'heard "{raw}" just after the tree spoke (probably its own voice, ignored)')
+            return
         text = normalise(raw)
         m = WAKE.search(text)
         if m:
@@ -635,7 +1044,8 @@ class VoiceRecognizer(threading.Thread):
         elif time.monotonic() - self._woken_at < self.WAKE_MEMORY_S:
             rest = text
         else:
-            log("voice", f'heard "{raw}" (no "christmas tree", ignored)')
+            busy = f", while {self.audio.busy} plays" if self.audio.busy else ""
+            log("voice", f'heard "{raw}" (no "christmas tree"{busy}, ignored)')
             return
         if not rest:
             self._woken_at = time.monotonic()
@@ -646,13 +1056,56 @@ class VoiceRecognizer(threading.Thread):
         if command is None:
             log("voice", f'heard "{raw}", unknown command "{rest}"')
             return
-        log("voice", f'heard "{raw}", command: {command}' + (f' "{extra}"' if extra and command == "generate" else ""))
+        log("voice", f'heard "{raw}", command: {command}'
+                     + (f' "{extra}"' if extra and command in ("generate", "name") else ""))
+        busy = self.audio.busy
+        if command == "stop":
+            if not self.audio.stop_current("voice: stop"):
+                log("voice", "nothing playing to stop")
+            return
+        if busy and busy not in MUSIC:
+            log("voice", f'ignored while the tree is talking ({busy}); say "christmas tree stop" first')
+            return
+        if busy:
+            self.audio.stop_current(f"voice: {command}")
         if command in SUPPORTED_COLOURS or command in ("disco", "phase"):
             self.state.set_mode(command, f"voice: {command}")
         elif command == "gb":
             self.state.set_mode("geebee", "voice: gb")
         elif command in AUDIO_COMMANDS:
             self.audio.request(command, extra if command == "generate" else "")
+        elif command in FACE_COMMANDS:
+            self._face_command(command, extra)
+
+    def _face_command(self, command: str, extra: str) -> None:
+        if self.memory is None:
+            self.audio.request("greet", "Sorry, my face memory is switched off.")
+            return
+        face = self.memory.recent_face()
+        if face is None:
+            log("face", f"{command}: no face seen in the last 30s")
+            self.audio.request("greet", "I can't see you. Stand in front of my camera "
+                                        "and tell me again.")
+            return
+        if command == "forget":
+            log("face", f"forgetting {self.memory.label(face)}")
+            self.memory.forget(face)
+            self.audio.request("greet", "Okay, I've forgotten your face.")
+            return
+        # "my name is mal and ..." -> "Mal": up to two words, stop at filler words.
+        words = []
+        for w in extra.split():
+            if w in ("and", "please", "thanks", "thank", "okay", "ok") or len(words) == 2:
+                break
+            words.append(w.strip("'"))
+        if not words:
+            self.audio.request("greet", "Sorry, I didn't catch your name.")
+            return
+        name = " ".join(w.capitalize() for w in words)
+        old = self.memory.label(face)
+        self.memory.set_name(face, name)
+        log("face", f"{old} is now called {name}")
+        self.audio.request("greet", f"Nice to meet you, {name}! I'll remember you.")
 
 
 # -----------------------------------------------------------------------------
@@ -668,51 +1121,101 @@ def main() -> int:
                    help=f"Moonshine speech-to-text model (default: {DEFAULT_STT_MODEL})")
     p.add_argument("--voice", default=DEFAULT_VOICE, help=f"Moonshine TTS voice (default: {DEFAULT_VOICE})")
     p.add_argument("--speed", type=float, help="TTS speed multiplier, e.g. 0.9")
+    p.add_argument("--volume", type=int, default=int(os.environ.get("VLC_VOLUME", 75)),
+                   help="Music volume for sing/speak, 0-100 (default: $VLC_VOLUME, else 75)")
+    p.add_argument("--audio-out", choices=["auto", "pipewire", "direct"], default="auto",
+                   help="auto: through PipeWire (desktop volume applies) when it is running "
+                        "and its default output is the ReSpeaker, else straight to the "
+                        "ReSpeaker (default: auto)")
+    p.add_argument("--voice-volume", type=int, default=100,
+                   help="Speaking voice volume, 0-100 (default: 100)")
     p.add_argument("--llm-model", default=DEFAULT_LLM, help=f"hailo-ollama model (default: {DEFAULT_LLM})")
     p.add_argument("--llm-host", default=DEFAULT_HOST, help=f"hailo-ollama URL (default: {DEFAULT_HOST})")
     p.add_argument("--no-llm-autostart", action="store_true", help="Don't start hailo-ollama if it isn't running")
-    p.add_argument("--no-camera", action="store_true", help="Disable camera person detection")
-    p.add_argument("--hef", default=DEFAULT_HEF, help=f"Hailo detection model (default: {DEFAULT_HEF})")
+    p.add_argument("--jokes", choices=["bank", "mix", "llm"], default="bank",
+                   help="Where jokes come from: bank = the built-in joke bank (instant, reliably funny); "
+                        "mix = mostly the bank, sometimes the LLM; llm = the LLM, with the bank as "
+                        "examples and as a fallback (default: bank)")
+    p.add_argument("--no-camera", action="store_true", help="Disable the camera (person detection and faces)")
     p.add_argument("--confidence", type=float, default=0.5, help="Minimum person confidence (default: 0.5)")
     p.add_argument("--absent-seconds", type=float, default=5.0,
                    help="Seconds with nobody in view before a person counts as gone (default: 5)")
-    p.add_argument("--fps", type=float, default=5.0, help="Camera detection rate (default: 5)")
+    p.add_argument("--fps", type=float, default=3.0, help="Person checks per second (default: 3)")
     p.add_argument("--brightness", type=float, default=0.1, help="LED brightness 0-1 (default: 0.1)")
-    p.add_argument("-v", "--verbose", action="store_true", help="Log detections every second")
+    p.add_argument("--no-faces", action="store_true", help="Disable face recognition and greetings")
+    p.add_argument("--face-memory", default=str(Path(__file__).parent / "faces.json"),
+                   help="File where remembered faces are kept (default: faces.json)")
+    p.add_argument("--greet-after", type=float, default=60.0,
+                   help="Greet a face again after it has been out of view this long, in seconds (default: 60)")
+    p.add_argument("-v", "--verbose", action="store_true", help="Log detections and faces as they are seen")
     args = p.parse_args()
 
     state = State("disco")
-    arbiter = HailoArbiter()
-    alsa_device = respeaker_alsa_device()
+    if args.audio_out == "direct":
+        output = respeaker_alsa_device()
+    else:
+        ok, why = pipewire_ready()
+        if ok:
+            output = PIPEWIRE
+            log("audio", f"output through PipeWire ({why}): the desktop volume control applies")
+        else:
+            output = respeaker_alsa_device()
+            log("audio", f"PipeWire output unavailable ({why}); playing straight to {output}, "
+                         "so the desktop volume control won't apply")
+            if args.audio_out == "pipewire":
+                return 1
 
     log("main", "starting the AI Christmas tree...")
-    speaker = MoonshineSpeaker(voice=args.voice, speed=args.speed).start()
+    speaker = MoonshineSpeaker(voice=args.voice, speed=args.speed,
+                               output_device="pulse" if output == PIPEWIRE else None,
+                               volume=args.voice_volume / 100).start()
     log("audio", f"TTS voice {args.voice} loaded in {speaker.load_seconds:.1f}s "
                  f"-> {device_name_out(speaker.output_device)}")
-    brain = TreeBrain(arbiter, args.llm_model, args.llm_host, autostart=not args.no_llm_autostart)
-    brain.ensure_server()
+    brain = TreeBrain(args.llm_model, args.llm_host, autostart=not args.no_llm_autostart,
+                      joke_source=args.jokes)
+    if brain.ensure_server():
+        threading.Thread(target=brain.warm_up, daemon=True, name="llm-warm-up").start()
 
     listener = MoonshineListener(model=args.stt_model,
                                  on_error=lambda e: log("voice", f"error: {e}"))
-    audio = AudioController(state, speaker, brain, alsa_device)
-    audio.listener = listener
-    voice = VoiceRecognizer(state, listener, audio)
+    audio = AudioController(state, speaker, brain, output, music_volume=args.volume)
+    memory = greeter = None
+    models_ok = not args.no_camera and ensure_vision_models()
+    if not args.no_camera and not models_ok:
+        log("camera", "camera disabled: models unavailable")
+    if models_ok and not args.no_faces:
+        try:
+            memory = FaceMemory(Path(args.face_memory))
+            greeter = FaceGreeter(memory, audio, args.greet_after, verbose=args.verbose)
+        except Exception as e:
+            memory = greeter = None
+            log("face", f"face recognition disabled: {e}")
+    voice = VoiceRecognizer(state, listener, audio, memory)
 
     tree = RGBXmasTree(brightness=args.brightness)
     led = XmasTreeController(tree, state)
     detector = None
-    if not args.no_camera:
-        detector = PersonDetector(state, arbiter, args.hef, args.confidence,
-                                  args.absent_seconds, args.fps, verbose=args.verbose)
+    if models_ok:
+        detector = PersonDetector(state, args.confidence, args.absent_seconds, args.fps,
+                                  verbose=args.verbose, faces=greeter)
 
     print("=" * 64)
     print(f"Speech-to-text : Moonshine {args.stt_model} (CPU)")
     print(f"Text-to-speech : Moonshine {args.voice} (CPU)")
-    print(f"LLM            : {args.llm_model} on Hailo-10H via {args.llm_host}")
-    print(f"Camera trigger : " + ("off" if args.no_camera else
-                                  f"{Path(args.hef).stem} on Hailo-10H -> disco when a person appears"))
-    print(f"MP3 output     : VLC on {alsa_device}")
-    print(f"Commands       : christmas tree <{'|'.join(SUPPORTED_COLOURS + LIGHT_COMMANDS + AUDIO_COMMANDS)}>")
+    print(f"LLM            : {args.llm_model} on Hailo-10H via {args.llm_host} (flattery"
+          + ("" if args.jokes == "bank" else ", jokes") + ")")
+    print(f"Jokes          : {args.jokes}" + (f" ({len(JOKE_BANK)} jokes in the bank)"
+                                              if args.jokes != "llm" else " (bank as examples and fallback)"))
+    print(f"Camera trigger : " + ("NanoDet-Plus (CPU) -> disco when a person appears"
+                                  if detector else "off"))
+    print(f"Faces          : " + (f"YuNet + SFace (CPU), {len(memory.faces)} remembered in "
+                                  f"{Path(args.face_memory).name}, greet after {args.greet_after:.0f}s away"
+                                  if memory else "off"))
+    print(f"Audio output   : " + ("PipeWire -> ReSpeaker (desktop volume applies)"
+                                  if output == PIPEWIRE else f"{output} (direct)"))
+    print(f"Volume         : music {args.volume}%, voice {args.voice_volume}%")
+    print(f"Commands       : christmas tree <{'|'.join(SUPPORTED_COLOURS + LIGHT_COMMANDS + AUDIO_COMMANDS + CONTROL_COMMANDS)}>,\n"
+          "                 christmas tree my name is <name>, christmas tree forget me")
     print("=" * 64)
 
     try:
@@ -725,7 +1228,7 @@ def main() -> int:
             # Nudge the decoder towards the command vocabulary.
             listener._mic.set_keyterms(["Christmas tree"] + SUPPORTED_COLOURS
                                        + ["disco", "phase", "speak", "sing", "generate",
-                                          "joke", "flatter"])
+                                          "joke", "flatter", "stop", "my name is", "forget me"])
         except Exception as e:
             log("voice", f"keyterm biasing unavailable ({e})")
         log("voice", f"Moonshine {args.stt_model} loaded in {listener.load_seconds:.1f}s, "
@@ -739,9 +1242,13 @@ def main() -> int:
         log("main", "stopping...")
     finally:
         state.stop_event.set()
+        audio.stop_current("shutting down")   # cut off speech or music now
         for t in (voice, audio, detector, led):
             if t is not None and t.is_alive():
-                t.join(timeout=2.0)
+                t.join(timeout=5.0)
+                if t.is_alive():
+                    log("main", f"{t.name} thread did not stop in time")
+        log("main", "threads stopped")
         listener.stop()
         speaker.close()
         brain.close()
@@ -749,6 +1256,7 @@ def main() -> int:
             tree.close()
         except Exception:
             pass
+        log("main", "stopped")
     return 0
 
 
