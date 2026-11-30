@@ -300,7 +300,13 @@ VISION_MODEL_URLS = {
     "face_recognition_sface_2021dec.onnx":
         "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
 }
-SFACE_COSINE_THRESHOLD = 0.363   # OpenCV's recommended "same person" cut-off for SFace
+# SFace cosine similarity cut-offs. OpenCV recommends 0.363 for "same person",
+# but at that level one person was saved twice and the duplicate collected
+# fingerprints from wrong matches, so the tree is stricter:
+FACE_MATCH = 0.45      # at or above: recognised as that face
+FACE_LEARN = 0.50      # at or above: confident enough to add a new view of the face
+FACE_STRANGER = 0.30   # below: nobody it knows, may be saved as a new face
+FACE_MARGIN = 0.08     # best match must beat the next-best face by this much
 
 
 def ensure_vision_models(directory: Path = VISION_MODELS_DIR) -> bool:
@@ -336,7 +342,7 @@ class FaceMemory:
     fingerprints per face help it recognise people from different angles.
     """
 
-    def __init__(self, path: Path, threshold: float = SFACE_COSINE_THRESHOLD,
+    def __init__(self, path: Path, threshold: float = FACE_MATCH,
                  max_embeddings: int = 10):
         self.path = Path(path)
         self.threshold = threshold
@@ -360,15 +366,15 @@ class FaceMemory:
     def label(face: dict) -> str:
         return face.get("name") or f"visitor {face['id']}"
 
-    def match(self, feature) -> tuple[Optional[dict], float]:
-        """Best-matching known face and its similarity, or (None, best) below threshold."""
+    def match(self, feature) -> tuple[Optional[dict], float, float]:
+        """(best face, its similarity, next-best face's similarity). The face is
+        None below the match threshold."""
         with self._lock:
-            best, best_sim = None, -1.0
-            for face in self.faces:
-                sim = max(_cosine(feature, e) for e in face["embeddings"])
-                if sim > best_sim:
-                    best, best_sim = face, sim
-            return (best, best_sim) if best_sim >= self.threshold else (None, best_sim)
+            sims = sorted(((max(_cosine(feature, e) for e in face["embeddings"]), face["id"], face)
+                           for face in self.faces), key=lambda x: x[0], reverse=True)
+            best_sim, _, best = sims[0] if sims else (-1.0, 0, None)
+            second = sims[1][0] if len(sims) > 1 else -1.0
+            return (best if best_sim >= self.threshold else None), best_sim, second
 
     def enroll(self, feature) -> dict:
         with self._lock:
@@ -388,7 +394,9 @@ class FaceMemory:
                 face["visits"] = face.get("visits", 0) + 1
                 face["last_visit"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 changed = True
-            if similarity < 0.6 and len(face["embeddings"]) < self.max_embeddings:
+            # Only learn new views from confident matches (but not near-copies
+            # of a view it already has), so a wrong match can't build up.
+            if FACE_LEARN <= similarity < 0.8 and len(face["embeddings"]) < self.max_embeddings:
                 face["embeddings"].append(list(map(float, feature.ravel())))
                 changed = True
             if changed:
@@ -418,9 +426,13 @@ class FaceGreeter:
     Finds faces in camera frames, recognises them, and says hello.
 
     A face is greeted when it turns up after `greet_after` seconds out of
-    view (and the first time it is seen in a session). A face nobody has met
-    is only saved once it has been seen in two checks in a row, so blurry
-    one-off detections aren't remembered.
+    view (and the first time it is seen in a session). Guards against
+    mistakes:
+      * faces narrower than `min_face_px` (far away, or in photos) are ignored;
+      * a close call between two known faces gets a plain "Hello!", not a name;
+      * a face below the match threshold but not clearly a stranger is
+        probably someone known at a bad angle, so it isn't saved as new;
+      * a new face is only saved after two sightings in a row.
     """
 
     NEW_GREETING = ("Hello! I don't think we've met. Merry Christmas! "
@@ -429,9 +441,10 @@ class FaceGreeter:
     KNOWN_GREETINGS = ["Hello again, {name}!", "Welcome back, {name}! Merry Christmas!",
                        "Hi {name}, lovely to see you again."]
     UNNAMED_GREETING = "Hello again! I remember you, but I don't know your name yet."
+    UNSURE_GREETING = "Hello there! Merry Christmas!"
 
     def __init__(self, memory: FaceMemory, audio: "AudioController", greet_after: float,
-                 min_face_px: int = 50, verbose: bool = False):
+                 min_face_px: int = 70, verbose: bool = False):
         import cv2
         self.cv2 = cv2
         self.memory = memory
@@ -447,6 +460,7 @@ class FaceGreeter:
         self._last_seen: dict[int, float] = {}   # face id -> monotonic time, this session
         self._candidate = None                   # unknown face waiting for a 2nd sighting
         self._candidate_at = 0.0
+        self._unsure_greeted = -1e9              # last plain "Hello!" for a close call
 
     def process(self, frame_bgrx, now: float) -> None:
         """frame_bgrx: picamera2 XRGB8888 array (BGRA byte order)."""
@@ -460,12 +474,19 @@ class FaceGreeter:
             if f[2] < self.min_face_px:          # too small (far away) to recognise
                 continue
             feature = self.recognizer.feature(self.recognizer.alignCrop(img, f))
-            face, sim = self.memory.match(feature)
+            face, sim, second = self.memory.match(feature)
             if self.verbose:
                 who = self.memory.label(face) if face else "unknown"
-                log("face", f"{who} (similarity {sim:.2f}, detection {f[-1]:.2f})")
+                log("face", f"{who} (similarity {sim:.2f}, next best {second:.2f}, "
+                            f"width {f[2]:.0f}px, detection {f[-1]:.2f})")
+            if face is not None and sim - second < FACE_MARGIN:
+                self._unsure(face, sim, second, now)
+                continue
             if face is None:
-                self._unknown(feature, now)
+                if sim < FACE_STRANGER:
+                    self._unknown(feature, now)
+                elif self.verbose:
+                    log("face", f"not sure who this is (best {sim:.2f}); waiting for a clearer view")
                 continue
             last = self._last_seen.get(face["id"])
             new_visit = last is None or now - last > self.greet_after
@@ -479,9 +500,19 @@ class FaceGreeter:
                         else self.UNNAMED_GREETING)
                 self._greet(face, text)
 
+    def _unsure(self, face: dict, sim: float, second: float, now: float) -> None:
+        """Two known faces are almost equally likely: say hello without a name."""
+        if now - self._unsure_greeted < self.greet_after:
+            return
+        self._unsure_greeted = now
+        log("face", f"not sure who this is ({self.memory.label(face)} {sim:.2f}, "
+                    f"next best {second:.2f}); greeting without a name")
+        if self.audio.busy not in MUSIC:
+            self.audio.request("greet", self.UNSURE_GREETING)
+
     def _unknown(self, feature, now: float) -> None:
         if (self._candidate is not None and now - self._candidate_at < 3.0
-                and _cosine(self._candidate, feature) >= self.memory.threshold):
+                and _cosine(self._candidate, feature) >= FACE_MATCH):
             self._candidate = None
             face = self.memory.enroll(feature)
             self._last_seen[face["id"]] = now
@@ -508,7 +539,8 @@ class NanoDetPersons:
     """
     NanoDet-Plus-m (COCO, 416x416 input) from opencv_zoo, run with OpenCV DNN.
 
-    About 80 ms per frame on a Pi 5 CPU (YOLOX-s took about 520 ms). It finds
+    About 150 ms of CPU per frame, single-threaded, on a Pi 5 (YOLOX-s took several
+    times longer). It finds
     people from any side, including from behind, which face detection can't.
     """
 
@@ -575,7 +607,7 @@ class PersonDetector(threading.Thread):
     def __init__(self, state: State, confidence: float, absent_seconds: float, fps: float,
                  min_frames: int = 2, verbose: bool = False,
                  faces: Optional[FaceGreeter] = None,
-                 face_period_present: float = 0.25, face_period_idle: float = 1.0):
+                 face_period_present: float = 0.5, face_period_idle: float = 2.0):
         super().__init__(daemon=True, name="camera")
         self.faces = faces
         # Faces are checked often while someone is in view (a new face needs
@@ -603,6 +635,11 @@ class PersonDetector(threading.Thread):
 
     def run(self) -> None:
         try:
+            import cv2
+            # One thread per model run. OpenCV's default thread pool made each
+            # check ~40% more expensive in CPU time (threads waiting on each
+            # other), and Moonshine needs the cores while someone is talking.
+            cv2.setNumThreads(1)
             from picamera2 import Picamera2
             model = NanoDetPersons(VISION_MODELS_DIR / PERSON_MODEL)
             self.cam = Picamera2()
@@ -616,7 +653,7 @@ class PersonDetector(threading.Thread):
                       f"(confidence >= {self.confidence}, {1 / self.period:.0f} checks/s)")
         if self.faces:
             log("face", f"watching for faces on the CPU ({1 / self.face_period_present:.0f} "
-                        f"checks/s with someone in view, {1 / self.face_period_idle:.0f}/s otherwise), "
+                        f"checks/s with someone in view, every {self.face_period_idle:.0f}s otherwise), "
                         f"{len(self.faces.memory.faces)} faces remembered")
         person_due = 0.0
         try:
@@ -1184,7 +1221,7 @@ class VoiceRecognizer(threading.Thread):
         name = " ".join(w.capitalize() for w in words)
         old = self.memory.label(face)
         self.memory.set_name(face, name)
-        log("face", f"{old} is now called {name}")
+        log("face", f'{old} is now called {name} (heard: "{extra}")')
         self.audio.request("greet", f"Nice to meet you, {name}! I'll remember you.")
 
 
@@ -1220,7 +1257,7 @@ def main() -> int:
     p.add_argument("--confidence", type=float, default=0.5, help="Minimum person confidence (default: 0.5)")
     p.add_argument("--absent-seconds", type=float, default=5.0,
                    help="Seconds with nobody in view before a person counts as gone (default: 5)")
-    p.add_argument("--fps", type=float, default=3.0, help="Person checks per second (default: 3)")
+    p.add_argument("--fps", type=float, default=2.0, help="Person checks per second (default: 2)")
     p.add_argument("--brightness", type=float, default=0.1, help="LED brightness 0-1 (default: 0.1)")
     p.add_argument("--no-faces", action="store_true", help="Disable face recognition and greetings")
     p.add_argument("--face-memory", default=str(Path(__file__).parent / "faces.json"),
