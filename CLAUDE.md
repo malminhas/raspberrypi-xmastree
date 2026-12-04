@@ -9,7 +9,7 @@ This is a Raspberry Pi Christmas tree controller with three implementations:
 - `my-voice-tree.py`: AWS-based voice control (requires internet, AWS credentials)
 - `offline_voice_tree.py`: Fully offline voice control using Vosk and pyttsx3 (recommended)
 
-The offline version is the primary focus and has full architectural documentation in ARCHITECTURE.md.
+The offline version is the primary focus and has full architectural documentation in ARCHITECTURE_OFFLINE.md. The Pi 5 vision tree is documented in ARCHITECTURE_VISION.md.
 
 ## Development Environment Setup
 
@@ -204,7 +204,8 @@ Headless pulseaudio may need configuration (see README troubleshooting).
 - `08-I-Wish-it-Could-be-Christmas-Everyday.mp3`: Song for "sing" command
 - `model/`: Vosk speech recognition model (not in git)
 - `local.env`: AWS credentials (not in git)
-- `ARCHITECTURE.md`: Comprehensive C4 model documentation
+- `ARCHITECTURE_OFFLINE.md`: C4 model documentation for offline_voice_tree.py
+- `ARCHITECTURE_VISION.md`: Architecture of vision_voice_tree.py, with Mermaid system diagram
 - `README.md`: Installation instructions and feature comparison
 
 ## Important Implementation Details

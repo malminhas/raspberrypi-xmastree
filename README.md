@@ -2,7 +2,7 @@
 
 ## Introduction
 
-This repository contains experiments with PiHut's [3D Xmas Tree](https://thepihut.com/products/3d-xmas-tree-for-raspberry-pi). For detailed C4 style architecture documentation of the offline voice-controlled system, see [ARCHITECTURE.md](ARCHITECTURE.md). For development guidance, see [CLAUDE.md](CLAUDE.md).  See my Substack post [here](https://malm.substack.com/p/an-ai-christmas-carol) for more details on how the offline version was built.
+This repository contains experiments with PiHut's [3D Xmas Tree](https://thepihut.com/products/3d-xmas-tree-for-raspberry-pi). For detailed C4 style architecture documentation of the offline voice-controlled system, see [ARCHITECTURE_OFFLINE.md](ARCHITECTURE_OFFLINE.md). The Pi 5 vision tree (`vision_voice_tree.py`) is documented in [ARCHITECTURE_VISION.md](ARCHITECTURE_VISION.md). For development guidance, see [CLAUDE.md](CLAUDE.md).  See my Substack post [here](https://malm.substack.com/p/an-ai-christmas-carol) for more details on how the offline version was built.
 
 The project includes four main scripts:
 
