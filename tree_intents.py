@@ -33,6 +33,7 @@ AUDIO_COMMANDS = ["speak", "sing", "generate", "joke", "flatter"]
 CONTROL_COMMANDS = ["stop"]
 FACE_COMMANDS = ["name", "forget"]
 ASK = "ask"                     # a question or chat for the LLM
+SPOTIFY = "spotify"             # "play <something>": extra is what to play
 
 WAKE = re.compile(r"\bchristmas\s*(?:tree|trees|three)\b\s*(.*)")
 
@@ -43,7 +44,7 @@ ALIASES = {
     "flattery": "flatter", "flatter me": "flatter",
     "faze": "phase", "phases": "phase", "say": "generate",
     "g b": "gb", "gee bee": "gb", "great britain": "gb", "union jack": "gb",
-    "sing a song": "sing", "grey": "white", "gray": "white", "read": "red",
+    "sing a song": "sing", "sing me a song": "sing", "grey": "white", "gray": "white", "read": "red",
     "be quiet": "stop", "quiet": "stop", "shush": "stop", "shh": "stop",
     "enough": "stop", "stop it": "stop", "stop singing": "stop", "shut up": "stop",
     "my name is": "name", "my name's": "name", "call me": "name",
@@ -78,6 +79,25 @@ QUESTION_START = re.compile(
     r"^(?:what|what's|whats|why|who|who's|where|where's|when|how|how's|which|whose|"
     r"is|are|was|were|do|does|did|can|could|will|would|should|have|has|"
     r"tell me|explain|guess)\b")
+
+# "play fairytale of new york", "can you play some music please", "put on mariah carey".
+# Only at the start of what was said, so "the kids want to play outside" isn't a request.
+# Lead-ins can be stacked: "hello tree, can you please play ...".
+PLAY_REQUEST = re.compile(
+    r"^(?:(?:hey|hi|hello|hiya|ok|okay|so|right|now|please|tree|christmas tree|"
+    r"dear tree|there|can you|could you|would you|will you|would you mind|"
+    r"i want to hear|let's hear|lets hear|i'd like to hear|i would like to hear)\s+)*"
+    r"(?:play|put on|play me|play us)\b\s*(.*)")
+# ... or anywhere after "can you": "high tree, can you play omadon please" (misheard "hi").
+ASKED_TO = r"\b(?:(?:can|could|would|will) you|i'd like you to|i would like you to|i want you to)"
+PLAY_ASKED = re.compile(ASKED_TO + r"\s+(?:please\s+|just\s+)?(?:play|put on)\s+(.+)")
+# "I would like you to play." with the rest in the next line (a pause splits it).
+PLAY_DANGLING = re.compile(ASKED_TO + r"\s+(?:please\s+|just\s+)?(?:play|put on)$")
+# "ommadawn by mike oldfield on spotify" (the "play" got lost).
+ON_SPOTIFY = re.compile(r"^(.+?)\s+(?:on|from|off|in)\s+spotify$")
+# ... or "... play X on spotify" anywhere: never the LLM explaining how to use Spotify.
+PLAY_ON_SPOTIFY = re.compile(r"\b(?:play|put on)\s+(.+?)\s+(?:on|from|off)\s+spotify\b")
+PLAY_TRAILING = re.compile(r"\s+(?:please|for me|for us|on spotify|from spotify|thanks|thank you)$")
 
 # Name answers: "my name is sarah", "i'm sarah", "it's sarah", "sarah".
 NAME_CUES = re.compile(
@@ -130,6 +150,19 @@ def has_request_cue(text: str) -> bool:
     return bool(REQUEST_CUES.search(text))
 
 
+def play_target(text: str) -> str:
+    """What to play, without "please", "on spotify" and the like around it."""
+    text = re.sub(r"^(?:please|um|er|erm|uh|it's|its|it is|so)\s+", "", text.strip())
+    while PLAY_TRAILING.search(text):
+        text = PLAY_TRAILING.sub("", text)
+    return text.strip()
+
+
+def wants_more(text: str) -> bool:
+    """Did the line stop at "play", so what to play may come in the next line?"""
+    return bool(re.search(r"\b(?:play|put on)$", text))
+
+
 def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, str]]:
     """
     (command, extra) for a normalised line (the words after the wake word,
@@ -151,6 +184,14 @@ def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, s
     if m:
         return "name", m.group(1)
 
+    # "play fairytale of new york": Spotify (the tree falls back to its own song).
+    if PLAY_DANGLING.search(text) and not re.match(r"(?:what|which|who|how|why|where|when)\b", text):
+        return SPOTIFY, ""                       # "what games can you play" is a question
+    m = (PLAY_REQUEST.match(text) or PLAY_ASKED.search(text) or PLAY_ON_SPOTIFY.search(text)
+         or ON_SPOTIFY.match(text))
+    if m:
+        return SPOTIFY, play_target(m.group(1))
+
     # "christmas tree red", "disco", "red please".
     if explicit or short:
         cmd = _first_word_command(words, explicit)
@@ -165,7 +206,7 @@ def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, s
         return "joke", ""
     if re.search(r"\b(?:flatter|compliment)\w*\b|\bsay something nice\b", text):
         return "flatter", ""
-    if re.search(r"\bsing\b|\bplay (?:a |some |the |your )?(?:song|music|tune)\b", text):
+    if re.search(r"\bsing\b", text):
         return "sing", ""
 
     # Colours and modes need a request cue unless the wake word was said, and

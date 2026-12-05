@@ -15,6 +15,9 @@ on-device AI stack:
 * **Questions:** answered by the LLM, with the last few exchanges as
   context. News, weather, time, date and "how many sleeps until Christmas"
   are answered without it, since it has no internet and would make them up.
+* **Spotify (optional):** "play Fairytale of New York" plays it on the tree's
+  Spotify Connect speaker (Spotify Soloist, see INSTALL_SPOTIFY.md) through
+  spotify_player.py. Without Spotify, "play ..." sings the built-in song.
 * **Faces:** OpenCV YuNet + SFace on the CPU recognise faces. The tree
   says hello whenever someone turns up and remembers faces in faces.json
   (fingerprints, not photos). When it meets someone new it asks their name
@@ -218,9 +221,15 @@ class State:
     def mode(self) -> str:
         return self._mode
 
-    def set_mode(self, mode: str, reason: str) -> None:
+    def set_mode(self, mode: str, reason: str, now: bool = False) -> None:
+        """During audio the change waits until it finishes, unless `now`
+        (a colour asked for while music plays: show it and keep it)."""
         with self._lock:
-            if self.audio_active:
+            if self.audio_active and now:
+                if mode != self._mode:
+                    log("mode", f"{self._mode} -> {mode} ({reason})")
+                self._mode = self.last_mode = mode
+            elif self.audio_active:
                 if mode != self.last_mode:
                     log("mode", f"{self.last_mode} -> {mode} after audio finishes ({reason})")
                 self.last_mode = mode
@@ -1297,8 +1306,10 @@ class AudioController(threading.Thread):
     """
 
     def __init__(self, state: State, speaker: MoonshineSpeaker, brain: TreeBrain,
-                 output: str, music_volume: int = 75, names: Optional[NameQuestion] = None):
+                 output: str, music_volume: int = 75, names: Optional[NameQuestion] = None,
+                 spotify=None):
         super().__init__(daemon=True, name="audio")
+        self.spotify = spotify                # SpotifyPlayer, or None if Spotify isn't set up
         self.state = state
         self.speaker = speaker
         self.brain = brain
@@ -1319,8 +1330,8 @@ class AudioController(threading.Thread):
     FILLER_AFTER_S = 1.2
 
     def request(self, kind: str, text: str = "", name: Optional[str] = None) -> None:
-        """kind: speak, sing, generate, joke, flatter, greet, ask_name or answer.
-        name: who is asking, for answers."""
+        """kind: speak, sing, generate, joke, flatter, greet, ask_name, answer or
+        spotify (text: what to play). name: who is asking, for answers."""
         self.requests.put((kind, text, name))
 
     def stop_current(self, reason: str) -> bool:
@@ -1355,6 +1366,62 @@ class AudioController(threading.Thread):
                 return None                   # the reply is dropped when it arrives
         return result.get("text")
 
+    SPOTIFY_POLL_S = 3.0      # how often to ask Spotify whether it's still playing
+
+    def _wait(self, seconds: float) -> bool:
+        """Sleep, but return True early if stopped or shutting down."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.interrupt.is_set() or self.state.stop_event.is_set():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def _play_spotify(self, request: str) -> None:
+        """Search Spotify, say what's coming, play it on the tree's speaker, and
+        stay busy until it stops: the track ends, it's paused from a phone, or
+        "stop" is said (which pauses it)."""
+        from spotify_player import SpotifyError
+
+        def find():
+            try:
+                return self.spotify.find(request)
+            except SpotifyError as e:
+                return e
+        found = self._think(find)
+        if found is None:
+            return                                   # stopped while searching
+        if isinstance(found, Exception):
+            log("spotify", f"couldn't play \"{request}\": {found}")
+            self._say(f"Sorry, {found}" if "couldn't find" in str(found)
+                      else "Sorry, I can't reach Spotify right now.")
+            return
+        what, description = found
+        self._say(f"Playing {description}.")
+        if self.interrupt.is_set():
+            return
+        try:
+            self.spotify.start(what)
+        except SpotifyError as e:
+            log("spotify", str(e))
+            self._say("Sorry, Spotify wouldn't start playing.")
+            return
+        log("spotify", f"playing {description}")
+        if self._wait(self.SPOTIFY_POLL_S):          # give it a moment to start
+            self.spotify.pause()
+            log("spotify", "paused")
+            return
+        quiet = 0
+        while True:
+            if self._wait(self.SPOTIFY_POLL_S):
+                self.spotify.pause()
+                log("spotify", "paused")
+                return
+            quiet = 0 if self.spotify.is_playing() else quiet + 1
+            if quiet >= 2:                           # ended, or paused elsewhere
+                log("spotify", "finished")
+                return
+
     def _say(self, text: Optional[str]) -> None:
         if not text:
             return
@@ -1373,7 +1440,7 @@ class AudioController(threading.Thread):
                 continue
             self.interrupt.clear()
             self.busy = kind
-            display = ("sparkle" if kind in ("sing", "joke", "flatter", "answer")
+            display = ("sparkle" if kind in ("sing", "joke", "flatter", "answer", "spotify")
                        else None if kind in ("greet", "ask_name") else "idle")
             self.state.begin_audio(display, kind)
             stops = (self.state.stop_event, self.interrupt)
@@ -1395,6 +1462,8 @@ class AudioController(threading.Thread):
                         self.names.listen(time.monotonic())
                 elif kind == "answer":
                     self._say(self._think(lambda: self.brain.answer(text, name)))
+                elif kind == "spotify":
+                    self._play_spotify(text)
                 elif kind == "joke":
                     self._say(self._think(self.brain.joke))
                 elif kind == "flatter":
@@ -1414,7 +1483,7 @@ class AudioController(threading.Thread):
 # -----------------------------------------------------------------------------
 
 # Command vocabulary and parsing live in tree_intents.py (reloadable).
-MUSIC = ("speak", "sing")              # audio files: any command interrupts them
+MUSIC = ("speak", "sing", "spotify")   # music: colours change freely, other commands need "christmas tree"
 
 
 class VoiceRecognizer(threading.Thread):
@@ -1444,6 +1513,7 @@ class VoiceRecognizer(threading.Thread):
     ECHO_GUARD_S = 1.5    # lines this soon after the tree spoke that match its words are its own voice
     REFUSAL_EVERY_S = 30.0
     FOLLOW_UP_S = 12.0    # after an answer, anything said is a follow-up question
+    PLAY_MORE_S = 6.0     # after "I'd like you to play.", wait this long for what
 
     def __init__(self, state: State, listener: MoonshineListener, audio: AudioController,
                  memory: Optional[FaceMemory] = None, session: Optional[Session] = None,
@@ -1458,6 +1528,7 @@ class VoiceRecognizer(threading.Thread):
         self.brain = brain
         self._woken_at = 0.0
         self._refused_at = -1e9
+        self._play_more_until = 0.0     # waiting for what to play (see PLAY_MORE_S)
 
     def run(self) -> None:
         while not self.state.stop_event.is_set():
@@ -1494,8 +1565,15 @@ class VoiceRecognizer(threading.Thread):
             return
 
         intent = intents.interpret(rest, explicit, raw)
-        command = intent[0] if intent else None
         session = self.session.current() if self.session else None
+        # "I'd like you to play." ... "Ommadawn by Mike Oldfield.": the second line
+        # is what to play, unless it's another command.
+        if self._play_more_until:
+            if (now < self._play_more_until and busy is None and session is not None
+                    and (intent is None or intent[0] == intents.ASK)):
+                intent = (intents.SPOTIFY, intents.play_target(rest))
+            self._play_more_until = 0.0
+        command = intent[0] if intent else None
         gated = self.session is not None
         talking = busy is not None and busy not in MUSIC
 
@@ -1509,7 +1587,10 @@ class VoiceRecognizer(threading.Thread):
         if talking:
             log("voice", f'heard "{raw}" while the tree is talking ({busy}); say "stop" first')
             return
-        if not explicit and busy in MUSIC:
+        # During music, colours need no wake word (a lyric can only change the
+        # lights); anything else does, so the song can't give commands.
+        lights = command in intents.COLOURS or command in ("disco", "phase", "gb")
+        if not explicit and busy in MUSIC and not lights:
             log("voice", f'heard "{raw}" while {busy} plays (say "christmas tree ..." '
                          "to give a command, or \"stop\")")
             return
@@ -1540,21 +1621,41 @@ class VoiceRecognizer(threading.Thread):
             return
         command, extra = intent
         log("voice", f'heard "{raw}", command: {command}'
-                     + (f' "{extra}"' if extra and command in ("generate", "name", intents.ASK) else "")
+                     + (f' "{extra}"' if extra and command in ("generate", "name", intents.ASK,
+                                                               intents.SPOTIFY) else "")
                      + (f" (from {session['name']})" if session else "")
                      + (" (follow-up)" if follow_up else ""))
 
         if gated and session is None and not (command == "name" and self._unnamed_recent_face()):
             self._refuse()
             return
-        if busy:
+        # Lights change while music plays; anything else stops it first.
+        lights = command in intents.COLOURS or command in ("disco", "phase", "gb")  # LLM may have set it
+        keep_music = lights and busy in MUSIC
+        if busy and not keep_music:
             self.audio.stop_current(f"voice: {command}")
         if command in intents.COLOURS or command in ("disco", "phase"):
-            self.state.set_mode(command, f"voice: {command}")
+            self.state.set_mode(command, f"voice: {command}", now=keep_music)
         elif command == "gb":
-            self.state.set_mode("geebee", "voice: gb")
+            self.state.set_mode("geebee", "voice: gb", now=keep_music)
         elif command == intents.ASK:
             self.audio.request("answer", extra, session["name"] if session else None)
+        elif command == intents.SPOTIFY:
+            if self.audio.spotify is not None and not extra and intents.wants_more(rest):
+                until = self._play_more_until = now + self.PLAY_MORE_S
+                log("voice", "waiting for what to play...")
+
+                def nothing_more():
+                    if self._play_more_until == until:     # nothing came: Christmas music
+                        self._play_more_until = 0.0
+                        self.audio.request("spotify", "")
+                threading.Timer(self.PLAY_MORE_S, nothing_more).start()
+            elif self.audio.spotify is not None:
+                self.audio.request("spotify", extra)
+            else:
+                log("spotify", "not set up, singing the built-in song instead")
+                self.audio.request("greet", "Spotify isn't set up on me, so I'll sing my own song.")
+                self.audio.request("sing")
         elif command in intents.AUDIO_COMMANDS:
             self.audio.request(command, extra if command == "generate" else "")
         elif command in intents.FACE_COMMANDS:
@@ -1648,7 +1749,8 @@ class VoiceRecognizer(threading.Thread):
 # -----------------------------------------------------------------------------
 
 WATCHED_FILES = ["vision_voice_tree.py", "tree_intents.py", "offline_voice_tree.py",
-                 "moonshine_chat.py", "hailo_chat.py", "tree.py", "led_server.py"]
+                 "moonshine_chat.py", "hailo_chat.py", "tree.py", "led_server.py",
+                 "spotify_player.py"]
 RELOADABLE = {"tree_intents.py": "intents"}     # file -> global name of the module
 
 
@@ -1762,6 +1864,10 @@ def main() -> int:
                    help="File where remembered faces are kept (default: faces.json)")
     p.add_argument("--greet-after", type=float, default=60.0,
                    help="Greet a face again after it has been out of view this long, in seconds (default: 60)")
+    p.add_argument("--no-spotify", action="store_true",
+                   help="Don't use Spotify: 'play ...' sings the built-in song")
+    p.add_argument("--spotify-device", default=None,
+                   help="Spotify Connect speaker name (default: $SPOTIFY_DEVICE_NAME, else 'Christmas Tree')")
     p.add_argument("--no-gate", action="store_true",
                    help="Take commands from anyone after 'christmas tree', not only from recognised people")
     p.add_argument("--no-hot-update", action="store_true",
@@ -1798,7 +1904,20 @@ def main() -> int:
     listener = MoonshineListener(model=args.stt_model,
                                  on_error=lambda e: log("voice", f"error: {e}"))
     names = NameQuestion()
-    audio = AudioController(state, speaker, brain, output, music_volume=args.volume, names=names)
+    spotify, spotify_status = None, "off (--no-spotify)"
+    if not args.no_spotify:
+        try:
+            from spotify_player import DEFAULT_DEVICE, SpotifyPlayer
+            spotify = SpotifyPlayer(device_name=args.spotify_device or DEFAULT_DEVICE)
+            ok, why = spotify.available()
+            spotify_status = f"{why}" if ok else f"off ({why})"
+            if not ok:
+                spotify = None
+        except Exception as e:
+            spotify, spotify_status = None, f"off ({e})"
+        log("spotify", spotify_status)
+    audio = AudioController(state, speaker, brain, output, music_volume=args.volume, names=names,
+                            spotify=spotify)
     memory = greeter = None
     session = None if args.no_gate else Session()
     models_ok = not args.no_camera and ensure_vision_models()
@@ -1844,9 +1963,11 @@ def main() -> int:
     print(f"Audio output   : " + ("PipeWire -> ReSpeaker (desktop volume applies)"
                                   if output == PIPEWIRE else f"{output} (direct)"))
     print(f"Volume         : music {args.volume}%, voice {args.voice_volume}%")
+    print(f"Spotify        : {spotify_status}")
     print(f"Listening to   : " + ("recognised people in view, no wake word needed"
                                   if session else "anyone, after 'christmas tree'"))
-    print(f"Commands       : natural requests (\"change colour to red\", \"tell me a joke\"),\n"
+    print(f"Commands       : natural requests (\"change colour to red\", \"tell me a joke\",\n"
+          f"                 \"play fairytale of new york\"),\n"
           f"                 questions, or christmas tree <{'|'.join(intents.COLOURS + intents.LIGHT_COMMANDS + intents.AUDIO_COMMANDS + intents.CONTROL_COMMANDS)}>,\n"
           "                 my name is <name>, forget me")
     print(f"Hot update     : " + ("off" if updater is None else

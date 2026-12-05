@@ -38,6 +38,7 @@ Use from Python (vision_voice_tree.py):
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
 import re
 import sys
@@ -57,6 +58,18 @@ GENERIC_REQUESTS = {"", "music", "some music", "a song", "some songs", "somethin
                     "some christmas songs", "a christmas song", "christmas", "carols",
                     "some carols", "christmas carols"}
 DEFAULT_PLAYLIST_QUERY = "christmas hits"
+
+
+def _clean(name: str) -> str:
+    """'Ommadawn (Deluxe Edition)' -> 'Ommadawn': nicer to say, better to compare."""
+    return " ".join(re.sub(r"\(.*?\)|\[.*?\]|\s-\s.*", " ", name).split()) or name
+
+
+def _similar(a: str, b: str) -> float:
+    """0..1: how alike two titles are, ignoring case, brackets and punctuation."""
+    def norm(s: str) -> str:
+        return " ".join(re.sub(r"[^\w\s]", " ", _clean(s).lower().replace("&", " and ")).split())
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio()
 
 
 class SpotifyError(RuntimeError):
@@ -158,8 +171,10 @@ class SpotifyPlayer:
 
     @staticmethod
     def _describe_track(t: dict) -> str:
-        artists = ", ".join(a["name"] for a in t.get("artists", [])[:2])
-        return f"{t['name']} by {artists}" if artists else t["name"]
+        """Short enough to say: 'Fairytale of New York by The Pogues'."""
+        artists = t.get("artists") or []
+        name = _clean(t["name"])
+        return f"{name} by {artists[0]['name']}" if artists else name
 
     def _search(self, request: str) -> tuple[dict, str]:
         """(start_playback kwargs, spoken description) for a request."""
@@ -177,16 +192,33 @@ class SpotifyPlayer:
             p = items[0]
             return {"context_uri": p["uri"]}, f"the playlist {p['name']}"
         query = text.replace(" by ", " ")
-        items = (sp.search(q=query, type="track", limit=5).get("tracks") or {}).get("items") or []
-        items = [t for t in items if t]
-        if not items:
+        found = sp.search(q=query, type="track,album,artist", limit=5)
+        tracks, albums, artists = ([x for x in ((found.get(k) or {}).get("items") or []) if x]
+                                   for k in ("tracks", "albums", "artists"))
+        if not (tracks or albums):
             raise SpotifyError(f"I couldn't find {request} on Spotify")
-        t = items[0]
-        return {"uris": [t["uri"]]}, self._describe_track(t)
 
-    def play(self, request: str) -> str:
-        """Search for `request` and play it on the tree. Returns what is playing,
-        e.g. "Fairytale of New York by The Pogues"; raises SpotifyError."""
+        def score(item: dict) -> float:
+            names = " ".join(a["name"] for a in item.get("artists", []))
+            return max(_similar(query, f"{item['name']} {names}"), _similar(query, item["name"]))
+
+        # Spotify's top track is usually right (it ranks by popularity), but
+        # speech recognition mishears names ("omadon by michael field"), and
+        # then the album search often does better. Only switch when it's clearly
+        # better, so covers with the exact title don't beat the original.
+        track_score = score(tracks[0]) if tracks else 0.0
+        album = max(albums, key=score, default=None)  # max keeps the first of equals
+        artist = artists[0] if artists else None
+        if artist and _similar(query, artist["name"]) >= 0.9 and track_score < 0.9:
+            return {"context_uri": artist["uri"]}, artist["name"]          # "put on mariah carey"
+        if album and (not tracks or score(album) > track_score + 0.15):
+            return {"context_uri": album["uri"]}, self._describe_track(album)  # from track 1
+        return {"uris": [tracks[0]["uri"]]}, self._describe_track(tracks[0])
+
+    def find(self, request: str) -> tuple[dict, str]:
+        """Check the speaker and search, without playing yet, so the caller can
+        announce it first. Returns (what to pass to start(), description);
+        raises SpotifyError."""
         ok, why = self.available()
         if not ok:
             raise SpotifyError(f"Spotify isn't ready: {why}")
@@ -195,10 +227,20 @@ class SpotifyPlayer:
             raise SpotifyError(f"Spotify can't see the speaker called {self.device_name}. "
                                "Is Soloist running? Check: systemctl --user status soloist")
         kwargs, description = self._search(request)
+        return dict(kwargs, device_id=device), description
+
+    def start(self, found: dict) -> None:
+        """Start playing something returned by find(); raises SpotifyError."""
         try:
-            self._client().start_playback(device_id=device, **kwargs)
+            self._client().start_playback(**found)
         except Exception as e:
             raise SpotifyError(f"Spotify wouldn't start playing ({e})") from e
+
+    def play(self, request: str) -> str:
+        """Search for `request` and play it on the tree. Returns what is playing,
+        e.g. "Fairytale of New York by The Pogues"; raises SpotifyError."""
+        found, description = self.find(request)
+        self.start(found)
         return description
 
     def is_playing(self) -> bool:
