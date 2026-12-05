@@ -12,3 +12,5 @@ faces.json
 faces.tmp
 vision_models/
 hailort.*.log
+.spotify_cache
+*~

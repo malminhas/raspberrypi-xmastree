@@ -785,6 +785,7 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 1. Set up the AI HAT+ 2, `hailo-ollama` and a model as described in [AI Acceleration with the Hailo-10H](#ai-acceleration-with-the-hailo-10h-hailo_chatpy).
 2. Install Moonshine as described in [On-Device Speech with Moonshine](#on-device-speech-with-moonshine-moonshine_chatpy).
 3. Connect and test the camera as described in [Setting up the Camera Module 3](#setting-up-the-camera-module-3). `picamera2` comes with Raspberry Pi OS. The virtualenv picks it up because it was created with `--system-site-packages`.
+4. Optional, work in progress: make the Pi a Spotify Connect speaker and control it with [`spotify_player.py`](spotify_player.py), as described in [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md). It needs Spotify Premium and internet. As of December 2026 Spotify refuses audio keys to librespot, so tracks start but no sound plays; see the known issue in that guide.
 
 ### Setting up the Camera Module 3
 
