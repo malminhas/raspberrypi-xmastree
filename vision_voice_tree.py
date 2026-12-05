@@ -9,7 +9,7 @@ on-device AI stack:
 * **Speech-to-text and text-to-speech: Moonshine** (moonshine_chat.py), on the
   CPU. Replaces Vosk and pyttsx3/Piper.
 * **AI engine: the AI HAT+ 2 (Hailo-10H)**. It runs the LLM for "joke" and
-  "flatter" (qwen2 via hailo-ollama, see hailo_chat.py).
+  "flatter" (qwen2.5-instruct via hailo-ollama, see hailo_chat.py).
 * **Camera trigger:** NanoDet-Plus person detection on the CPU. When a person
   comes into view, the tree switches to disco mode.
 * **Questions:** answered by the LLM, with the last few exchanges as
@@ -113,7 +113,9 @@ from moonshine_chat import (
     list_output_devices,
 )
 
-DEFAULT_LLM = "qwen2:1.5b"
+# qwen2.5-instruct understands requests much better than qwen2:1.5b (held-out
+# classify evals 12/20 against 5/20, see test_llm_intents.py) at the same size.
+DEFAULT_LLM = "qwen2.5-instruct:1.5b"
 
 HERE = Path(__file__).resolve().parent
 
@@ -1017,6 +1019,7 @@ FLATTERY_TOPICS = ["my laugh", "my intelligence", "my taste in music", "my danci
 def _clean_reply(text: str, max_words: int = 70) -> str:
     """Make LLM output safe to speak: drop reasoning, markdown and runaway length."""
     text = re.sub(r"<think>.*?</think>", " ", text, flags=re.S)
+    text = re.split(r"<\|", text, maxsplit=1)[0]   # stray chat tokens (<|im_start|>...): stop there
     text = re.sub(r"[*_#`\"“”]", "", text)
     text = " ".join(text.split())
     words = text.split()
@@ -1647,7 +1650,7 @@ class VoiceRecognizer(threading.Thread):
         if follow_up:
             intent = (intents.ASK, rest)
         # Requests the word rules couldn't place go to the LLM.
-        if intent is None and self.brain is not None and (explicit or intents.has_request_cue(rest)):
+        if intent is None and self.brain is not None and intents.worth_asking_llm(rest, explicit):
             intent = self.brain.classify(rest)
             if intent:
                 log("llm", f'understood "{rest}" as {intent[0]}')

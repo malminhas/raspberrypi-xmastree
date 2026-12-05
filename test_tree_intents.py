@@ -102,6 +102,18 @@ def test_llm_play_answer_only_for_music(text, ok):
     assert intents.llm_play_ok(text) is ok
 
 
+@pytest.mark.parametrize("raw, ask", [
+    ("the kids want to play outside", False),     # "play" means a game: never the LLM
+    ("can you make it look like a fire engine", True),
+    ("I'm going to put the kettle on", False),    # no request cue
+])
+def test_which_lines_go_to_the_llm(raw, ask):
+    text = intents.normalise(raw)
+    explicit, rest = intents.wake_split(text)
+    assert heard(raw) is None
+    assert intents.worth_asking_llm(rest, explicit) is ask
+
+
 def test_play_with_a_title_doesnt_wait():
     assert not intents.wants_more(intents.normalise("play jingle bells"))
 

@@ -3,7 +3,7 @@ Evals: how the LLM on the Hailo understands requests.
 
 The tree's word rules (tree_intents.py, tested in test_tree_intents.py)
 handle most lines. What they can't place goes to TreeBrain.classify(),
-which asks qwen2:1.5b on the Hailo-10H for one command word. These evals
+which asks the LLM (qwen2.5-instruct:1.5b) on the Hailo-10H for one command word. These evals
 send phrases to that same call and check the answer, so they need
 hailo-ollama running (the tree starts it; these tests never do):
 
@@ -19,7 +19,9 @@ A summary table at the end (from conftest.py) shows every answer and how
 long it took. A small model is not deterministic across versions, so treat
 failures as findings to look at, not necessarily bugs.
 
-Environment: XMASTREE_LLM_MODEL (default qwen2:1.5b), XMASTREE_LLM_HOST.
+Environment: XMASTREE_LLM_MODEL (default: the tree's, vision_voice_tree.DEFAULT_LLM), XMASTREE_LLM_HOST.
+Changing the model loads it onto the Hailo in place of the tree's; the tree
+reloads its own on its next request.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ import tree_intents as intents
 
 vvt = pytest.importorskip("vision_voice_tree")
 
-MODEL = os.environ.get("XMASTREE_LLM_MODEL", "qwen2:1.5b")
+MODEL = os.environ.get("XMASTREE_LLM_MODEL", vvt.DEFAULT_LLM)
 HOST = os.environ.get("XMASTREE_LLM_HOST", vvt.DEFAULT_HOST)
 
 RESULTS: list[dict] = []          # read by conftest.py for the summary
@@ -143,7 +145,7 @@ def decide(brain, raw):
     explicit, rest = intents.wake_split(text)
     intent = intents.interpret(rest, explicit, raw)
     seconds = 0.0
-    if intent is None and (explicit or intents.has_request_cue(rest)):
+    if intent is None and intents.worth_asking_llm(rest, explicit):
         t = time.monotonic()
         intent = brain.classify(rest)
         seconds = time.monotonic() - t

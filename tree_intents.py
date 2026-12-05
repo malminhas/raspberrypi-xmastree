@@ -186,6 +186,13 @@ def llm_play_ok(text: str) -> bool:
     return not PLAY_GAME.search(text)
 
 
+def worth_asking_llm(text: str, explicit: bool) -> bool:
+    """Should a line the rules couldn't place go to the LLM to classify? Only
+    if it looks like a request (or followed "christmas tree"), and not when
+    "play" means a game: a small model then guesses something ("flatter")."""
+    return (explicit or has_request_cue(text)) and llm_play_ok(text)
+
+
 def wants_more(text: str) -> bool:
     """Did the line stop at "play", so what to play may come in the next line?"""
     return bool(re.search(r"\b(?:play|put on)$", text))
