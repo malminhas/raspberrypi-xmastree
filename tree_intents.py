@@ -84,13 +84,19 @@ QUESTION_START = re.compile(
 # Only at the start of what was said, so "the kids want to play outside" isn't a request.
 # Lead-ins can be stacked: "hello tree, can you please play ...".
 PLAY_REQUEST = re.compile(
-    r"^(?:(?:hey|hi|hello|hiya|ok|okay|so|right|now|please|tree|christmas tree|"
-    r"dear tree|there|can you|could you|would you|will you|would you mind|"
+    r"^(?:(?:hey|hay|hi|high|hello|hullo|hiya|ok|okay|so|right|now|please|\w*tree\w*|"
+    r"christmas tree|dear tree|there|can you|could you|would you|will you|would you mind|"
     r"i want to hear|let's hear|lets hear|i'd like to hear|i would like to hear)\s+)*"
     r"(?:play|put on|play me|play us)\b\s*(.*)")
 # ... or anywhere after "can you": "high tree, can you play omadon please" (misheard "hi").
 ASKED_TO = r"\b(?:(?:can|could|would|will) you|i'd like you to|i would like you to|i want you to)"
 PLAY_ASKED = re.compile(ASKED_TO + r"\s+(?:please\s+|just\s+)?(?:play|put on)\s+(.+)")
+# "I'd like to hear driving home for christmas" (no "play" needed).
+PLAY_HEAR = re.compile(r"^(?:\S+\s+){0,3}?(?:i want to hear|i'd like to hear|i would like to hear|"
+                       r"i'd love to hear|let's hear|lets hear|can we hear|can i hear)\s+"
+                       r"(?!(?:the |a |some |another )?(?:news|weather|forecast|joke|story|time)\b)(.+)")
+# "hightree, please play fairytale of new york": "please play" anywhere.
+PLAY_PLEASE = re.compile(r"\bplease\s+(?:play|put on)\s+(.+)")
 # "I would like you to play." with the rest in the next line (a pause splits it).
 PLAY_DANGLING = re.compile(ASKED_TO + r"\s+(?:please\s+|just\s+)?(?:play|put on)$")
 # "ommadawn by mike oldfield on spotify" (the "play" got lost).
@@ -150,12 +156,34 @@ def has_request_cue(text: str) -> bool:
     return bool(REQUEST_CUES.search(text))
 
 
+# Greetings and misheard "tree"s at the start of a line.
+ADDRESS = re.compile(r"^(?:(?:hey|hay|hi|high|hello|hullo|hiya|oi|ok|okay|three|\w*trees?)\s+)+")
+
+
 def play_target(text: str) -> str:
     """What to play, without "please", "on spotify" and the like around it."""
     text = re.sub(r"^(?:please|um|er|erm|uh|it's|its|it is|so)\s+", "", text.strip())
     while PLAY_TRAILING.search(text):
         text = PLAY_TRAILING.sub("", text)
     return text.strip()
+
+
+def play_after(text: str) -> str:
+    """For a play request the rules missed (the LLM said "play"): the words
+    after the last "play", or "" for some Christmas music."""
+    m = re.search(r".*\b(?:play|put on|hear|hearing|listen to|listening to)\s+(.+)", text)
+    return play_target(m.group(1)) if m else ""
+
+
+# "play" that means a game, not music: the LLM's "play" doesn't count for these.
+PLAY_GAME = re.compile(
+    r"\bplay(?:s|ing)?\s+(?:outside|out|with|games?|a game|football|cards|tag|nicely|together|"
+    r"in the|on the|at|hide and seek)\b")
+
+
+def llm_play_ok(text: str) -> bool:
+    """May an LLM "play" answer start Spotify? Not for "the kids want to play outside"."""
+    return not PLAY_GAME.search(text)
 
 
 def wants_more(text: str) -> bool:
@@ -170,6 +198,12 @@ def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, s
     command, or ASK with the question as extra. None means "not sure": the
     caller may ask the LLM to classify it.
     """
+    # "Tree red.", "Three stop.", "Hi tree, disco": drop the greeting in front
+    # (Moonshine hears "christmas tree" in many ways), and "yellows" -> "yellow".
+    rest = ADDRESS.sub("", text)
+    text = rest if rest else text
+    said = text                                  # unchanged, for song titles ("the blues brothers")
+    text = " ".join(w[:-1] if w.endswith("s") and w[:-1] in COLOURS else w for w in text.split())
     words = text.split()
     if not words:
         return None
@@ -185,10 +219,11 @@ def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, s
         return "name", m.group(1)
 
     # "play fairytale of new york": Spotify (the tree falls back to its own song).
-    if PLAY_DANGLING.search(text) and not re.match(r"(?:what|which|who|how|why|where|when)\b", text):
+    if PLAY_DANGLING.search(said) and not re.match(r"(?:what|which|who|how|why|where|when)\b", said):
         return SPOTIFY, ""                       # "what games can you play" is a question
-    m = (PLAY_REQUEST.match(text) or PLAY_ASKED.search(text) or PLAY_ON_SPOTIFY.search(text)
-         or ON_SPOTIFY.match(text))
+    m = (PLAY_REQUEST.match(said) or PLAY_ASKED.search(said) or PLAY_PLEASE.search(said)
+         or PLAY_HEAR.match(said)
+         or PLAY_ON_SPOTIFY.search(said) or ON_SPOTIFY.match(said))
     if m:
         return SPOTIFY, play_target(m.group(1))
 
@@ -221,6 +256,10 @@ def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, s
         if len(found) == 1:
             return found.pop(), ""
 
+    # "can you make it look like a fire engine": a request the rules can't
+    # place, so leave it to the LLM to classify rather than answer.
+    if question and re.match(r"(?:can|could|would|will) you (?:please )?(?:make|turn|change|set|switch|go)\b", text):
+        return None
     if question:
         return ASK, text
     return None

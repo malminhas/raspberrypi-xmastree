@@ -979,7 +979,8 @@ FLATTERY_EXAMPLES = [
 INTENT_SYSTEM = ("You control a talking Christmas tree. Turn what the person said into one "
                  "command word from this list: red, green, blue, yellow, orange, purple, white, "
                  "pink, brown, black (lights off), disco (flashing party colours), phase (slow "
-                 "rainbow), gb (Union Jack), joke, flatter, sing, question (they are asking the "
+                 "rainbow), gb (Union Jack), joke, flatter, sing (the tree's own song), play (play "
+                 "a song, an artist or music from Spotify), question (they are asking the "
                  "tree something or chatting to it), none (not meant for the tree). "
                  "Reply with the command word only.")
 INTENT_EXAMPLES = [
@@ -992,6 +993,9 @@ INTENT_EXAMPLES = [
     ("cheer me up", "joke"),
     ("say something lovely about me", "flatter"),
     ("give us a song", "sing"),
+    ("hey there, please play driving home for christmas", "play"),
+    ("put some music on", "play"),
+    ("I fancy hearing some Abba", "play"),
     ("you look lovely today", "question"),
     ("I'm going to put the kettle on", "none"),
     ("make it look like the sun", "yellow"),
@@ -1149,6 +1153,10 @@ class TreeBrain:
         word = word[0] if word else "none"
         if word in INTENT_WORDS:
             return word, ""
+        if word == "play":
+            if not intents.llm_play_ok(text):
+                return None                   # "the kids want to play outside"
+            return intents.SPOTIFY, intents.play_after(text)
         if word == "question":
             return intents.ASK, text
         return None
