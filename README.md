@@ -742,20 +742,21 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 
 ### Key Features
 - **It only takes requests from people it knows.** When the camera recognises a face that has a name, the tree starts *listening to* that person, and stops when they leave (5 s with nobody in view). Anyone else is ignored. If a stranger says "christmas tree ...", the tree politely asks them to come and say hello to the camera. "stop" works for everyone. `--no-gate` switches this off: then anyone can give commands, but only after "christmas tree", as in `offline_voice_tree.py`. Without the camera the tree works that way automatically.
-- **Talk to it naturally.** A recognised person doesn't need to say "christmas tree". "change colour to red", "make it go disco", "lights off", "show me the Union Jack" and "tell me a joke" all work. [`tree_intents.py`](tree_intents.py) finds the command in what was said. Everyday chat is ignored: a colour word only counts with a sign that it's a request ("make it red", "red please"), so "I like your red jumper" does nothing. Requests the rules can't place ("make it look like a fire engine") go to the LLM, which picks a command or says it isn't one. The original "christmas tree <command>" phrases still work, and `generate` speaks whatever follows it: "christmas tree generate merry christmas everyone".
+- **Talk to it naturally.** A recognised person doesn't need to say "christmas tree". "change colour to red", "make it go disco", "lights off", "show me the Union Jack" and "tell me a joke" all work. [`tree_intents.py`](tree_intents.py) finds the command in what was said. Everyday chat is ignored: a colour word only counts with a sign that it's a request ("make it red", "red please"), so "I like your red jumper" does nothing. Requests the rules can't place ("make it look like a fire engine", "can you make it the colour of the sea") go to the LLM, which picks a command or says it isn't one. The small LLM gets many of these wrong; the [LLM evals](#0-automated-tests-and-llm-evals) measure how often. The original "christmas tree <command>" phrases still work, and `generate` speaks whatever follows it: "christmas tree generate merry christmas everyone".
 - **It asks new people their name.** A new face is greeted with "Hello! I don't think we've met. Merry Christmas! May I ask what your name is?". For 8 s after asking, the tree takes the next thing it hears as the answer, without the wake word: "Sarah", "I'm Sarah" or "my name is Mary Jane and ...". If it doesn't catch a name it asks once more. The name is saved against that face, the tree replies "Lovely to meet you, Sarah!", and Sarah can give commands straight away and on every later visit. Faces it remembers but has no name for are asked again on their next visit.
 - **Ask it questions.** "why is the sky blue?" and "christmas tree, you look lovely today" go to `qwen2:1.5b` on the Hailo, which answers in a sentence or three and addresses you by name. For 12 s after an answer, anything you say counts as a follow-up, even when it isn't phrased as a question ("tell me more", "the headlines"), and the LLM sees your last three exchanges. If a reply takes longer than 1.2 s, the tree says "Hmm, let me think." while it works. Quick replies get no filler.
+- **Plays Spotify (optional).** "play Fairytale of New York" plays it on the tree's speaker. The Pi is a Spotify Connect speaker running Spotify Soloist, and [`spotify_player.py`](spotify_player.py) controls it (setup in [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md); needs Premium and internet). The tree says only "Playing Fairytale of New York by The Pogues." and the lights sparkle. "can you play ...", "please play ...", "put on ...", "I'd like to hear ..." and "... on Spotify" work too, even after a misheard greeting ("Hightree, please play ..."). If you pause after "I'd like you to play", the next thing you say is taken as the title. Speech recognition often mangles titles and names, so the search looks at both tracks and albums and picks the closest ("omadon by michael field" finds Ommadawn by Mike Oldfield). Gibberish still plays Spotify's nearest match. "play some Christmas music" or just "play" plays a Christmas hits playlist. "stop" pauses it. Without Spotify set up, "play ..." sings the built-in song instead.
 - **Honest about what it can't know.** The LLM runs offline, so it can't know the news or the weather, and a small model will happily make them up. Those questions get a friendly "I don't have an internet connection" instead. The time, the date and "how many sleeps until Christmas?" are answered from the Pi's clock, instantly.
 - **Jokes from a joke bank.** `joke` tells one of 38 proven Christmas puns, instantly, and tells every one before any repeats. `qwen2:1.5b` turned out to be poor at jokes: it gets the question-and-punchline shape right, but the wordplay is missing ("What do you call a mistletoe that has been kissed? A kissy!"). Better prompting fixed the shape but not the humour. `--jokes llm` still asks the LLM, showing it 6 bank jokes as examples each time and telling a bank joke if the reply isn't a usable joke. `--jokes mix` asks the LLM about a quarter of the time.
 - **LLM on the Hailo-10H.** Questions, `flatter` and vague requests use `qwen2:1.5b` through `hailo-ollama`, which the script starts if it isn't already running. The tree loads the model at startup and keeps it loaded, so replies take 1–5 s depending on length. If the LLM can't be reached, the tree says a built-in line instead.
 - **Speech on the CPU with Moonshine.** Speech-to-text uses `small-streaming`, and text-to-speech uses the Piper voice `piper_en_US-lessac-medium`. Vosk, pyttsx3 and a separate Piper install aren't needed.
-- **Voice can interrupt the tree.** "stop" (or "be quiet", "shush", "enough") stops the song, speech or a slow answer. During the song or `speak`, a command after "christmas tree" also stops the audio and then runs, so "christmas tree red" stops the song and turns the tree red. Without the wake word only "stop" works during music, so song lyrics such as "I'm dreaming of a white Christmas" can't change the lights. While the tree is speaking, only "stop" works. The mic stays on throughout, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out of it.
+- **Voice can interrupt the tree.** "stop" (or "be quiet", "shush", "enough") stops the song, a Spotify track, speech or a slow answer. **During music** (the song, Spotify or `speak`), colours, disco, phase and the Union Jack change the lights without stopping the music and without "christmas tree": "turn blue" just turns the tree blue. Any other command needs "christmas tree" first, and stops the music before it runs ("christmas tree tell me a joke"), so lyrics can't trigger anything but a colour change. While the tree is speaking, only "stop" works. The mic stays on throughout, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out of it.
 - **Camera-triggered disco.** NanoDet-Plus, a small person detector from OpenCV's model collection, runs on the CPU twice a second, about 150 ms of CPU per check. When a person comes into view the tree switches to disco. It spots people from any side, including from behind, which face detection can't. A voice command given while someone is still in view isn't overridden, and a new arrival triggers disco again.
-- **Face recognition and greetings.** Twice a second while someone is in view (every 2 s otherwise, and at once when someone arrives), the CPU looks for faces with OpenCV's YuNet and identifies them with SFace. The Hailo face models that are installed only run on the older Hailo-8L. When someone turns up after more than 60 s away, the tree says hello: "Hello again, Mal!", or asks their name if it doesn't know it.
+- **Face recognition and greetings.** Twice a second while someone is in view (every 2 s otherwise, and at once when someone arrives), the CPU looks for faces with OpenCV's YuNet and identifies them with SFace. The Hailo face models that are installed only run on the older Hailo-8L. When someone turns up after more than 60 s away, the tree says hello: "Hello again, Mal!", or asks their name if it doesn't know it. Whenever it starts listening to someone, it flashes white for half a second, and someone back within the 60 s gets a short "Hi again, Mal." (at most every 15 s, and not over music), so you can tell it's ready.
   - **"my name is Mal"** renames the person the tree is listening to, for example to fix a misheard name. Outside a session it can only name a face seen in the last 30 s that has no name yet, so nobody can rename someone else.
   - **"forget me"** deletes the face of the person the tree is listening to.
 
-  Recognition is deliberately cautious, so one person isn't saved twice and nobody is greeted by the wrong name. A close call between two known faces gets a plain "Hello there!". A face that's neither clearly known nor clearly new waits for a clearer view. Faces too small to recognise reliably (far away, or in photos) are ignored. Each name is logged with exactly what was heard, so a misheard name is easy to spot. The thresholds are in [3b. Faces and names](#3b-faces-and-names). Face recognition decides who the tree listens to; it isn't security. A photo or a lookalike could get in.
+  Recognition keeps learning: confident sightings add new views of a face (up to 10), and once it has 10 it replaces the oldest learned view every 10 minutes at most, so it adapts to evening light. It is still careful, so one person isn't saved twice and nobody is greeted by the wrong name. A close call between two known faces gets a plain "Hello there!". A face that's neither clearly known nor clearly new waits for a clearer view. Faces too small to recognise reliably (far away, or in photos) are ignored. Each name is logged with exactly what was heard, so a misheard name is easy to spot. The thresholds are in [3b. Faces and names](#3b-faces-and-names). Face recognition decides who the tree listens to; it isn't security. A photo or a lookalike could get in.
 
   Faces are kept in `faces.json` as SFace fingerprints (128 numbers each), not photos. The file is in `.gitignore`. Delete it to forget everyone. The person and face models (about 43 MB) download to `vision_models/` the first time the tree runs.
 - **The desktop volume control works.** The tree plays speech and music through PipeWire, the Pi's audio system, so the desktop volume slider sets the overall level. `--volume` (music) and `--voice-volume` (speech) set levels relative to it. The microphone is still read straight from the ReSpeaker, which keeps its echo cancellation. Without PipeWire (for example when started as root at boot), the tree plays straight to the ReSpeaker instead. See [the volume slider stuck at 100%](#the-desktop-volume-slider-is-stuck-at-100) if the slider doesn't move.
@@ -776,6 +777,13 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
   22:04:24 [llm   ] reply in 3.1s: Sunlight is scattered by the air, and blue light scatters the most!
   22:05:02 [voice ] heard "Tell me a joke.", command: joke (from Mal)
   22:05:02 [joke  ] from the joke bank (38 jokes)
+  22:05:20 [voice ] heard "Please play fairy tale of New York.", command: spotify "fairy tale of new york" (from Mal)
+  22:05:20 [audio ] saying: Playing Fairytale of New York by The Pogues.
+  22:05:22 [spotify] playing Fairytale of New York by The Pogues
+  22:05:31 [voice ] heard "Turn blue.", command: blue (from Mal)
+  22:05:31 [mode  ] sparkle -> blue (voice: blue)
+  22:05:35 [voice ] heard "Stop.", command: stop
+  22:05:35 [spotify] paused
   22:05:40 [camera] nobody in view for 5s, person left
   22:05:40 [session] stopped listening to Mal (they left)
   ```
@@ -785,7 +793,7 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 1. Set up the AI HAT+ 2, `hailo-ollama` and a model as described in [AI Acceleration with the Hailo-10H](#ai-acceleration-with-the-hailo-10h-hailo_chatpy).
 2. Install Moonshine as described in [On-Device Speech with Moonshine](#on-device-speech-with-moonshine-moonshine_chatpy).
 3. Connect and test the camera as described in [Setting up the Camera Module 3](#setting-up-the-camera-module-3). `picamera2` comes with Raspberry Pi OS. The virtualenv picks it up because it was created with `--system-site-packages`.
-4. Optional: make the Pi a Spotify Connect speaker with Spotify's official Soloist client, and control it with [`spotify_player.py`](spotify_player.py), as described in [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md). It needs Spotify Premium and internet. The tree doesn't use it yet.
+4. Optional: make the Pi a Spotify Connect speaker with Spotify's official Soloist client, and control it with [`spotify_player.py`](spotify_player.py), as described in [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md). It needs Spotify Premium and internet. The tree picks it up automatically: the startup summary shows `Spotify : logged in, speaker 'Christmas Tree'`, or `off (...)` with the reason.
 
 ### Setting up the Camera Module 3
 
@@ -872,6 +880,8 @@ python vision_voice_tree.py --voice kokoro_am_santa  # a different Moonshine voi
 | `--no-faces` | off | Turn off face recognition and greetings |
 | `--face-memory` | `faces.json` | Where remembered faces are kept |
 | `--greet-after` | `60` | Seconds out of view before a face is greeted again |
+| `--no-spotify` | off | Don't use Spotify: "play ..." sings the built-in song |
+| `--spotify-device` | `$SPOTIFY_DEVICE_NAME`, else `Christmas Tree` | Name of the Spotify Connect speaker to play on |
 | `--no-gate` | off | Take commands from anyone after "christmas tree", not only from recognised people |
 | `--no-hot-update` | off | Don't reload or restart when the source files change |
 | `-v`, `--verbose` | off | Log the person count every second, and every face check: the face matched, its similarity, the next-best match and the face's width |
@@ -899,12 +909,43 @@ Each part of the tree has a named thread, so `top -H -p <pid>` shows where the C
 
 ### Testing
 
-Test from the bottom up: each part on its own, then the whole tree, then what happens when something fails. Run everything with the virtualenv active, from the project directory:
+Test from the bottom up: the automated tests first, then each part on its own, then the whole tree, then what happens when something fails. Run everything with the virtualenv active, from the project directory:
 
 ```bash
 source ~/.virtualenvs/xmastree/bin/activate
 cd ~/Desktop/CODE/raspberrypi-xmastree
 ```
+
+#### 0. Automated tests and LLM evals
+
+Two pytest files check how the tree turns what it hears into commands. Install pytest once with `pip install pytest`.
+
+```bash
+pytest test_tree_intents.py          # unit tests: under a second, no hardware or network
+pytest test_llm_intents.py -v        # LLM evals: about 40 s, needs hailo-ollama running
+pytest                               # both
+```
+
+- **`test_tree_intents.py`** (about 120 tests) covers [`tree_intents.py`](tree_intents.py) and the search logic in [`spotify_player.py`](spotify_player.py). It needs no Pi hardware, camera, microphone, LLM or internet, so it runs anywhere:
+  - colours, modes, stop, jokes, questions, names, the wake word, the echo check and local answers;
+  - play requests, including misheard ones from real logs ("Hightree, please play ...", "Three stop.", "Tree yellows.");
+  - choosing a track, album, artist or playlist, against a fake Spotify.
+
+  Every case should pass. When a phrase doesn't work on the tree, add the line from the log (`heard "..."`) as a new case, fix the rules, then run the whole file to make sure nothing else broke.
+- **`test_llm_intents.py`** sends phrases to `qwen2:1.5b` on the Hailo through the same `TreeBrain.classify()` call the tree uses. The tree normally has `hailo-ollama` running already. If it isn't reachable, the evals are skipped; they never start it themselves. There are two groups:
+  - **classify:** the LLM on its own, with phrases the rules can't place ("go like a banana", "I need a laugh", "put some Mariah Carey on").
+  - **pipeline:** the tree's whole decision for a line, rules first and then the LLM, as the voice thread does it.
+
+  A summary at the end lists every phrase with the LLM's answer, the expected answer and the time taken:
+  ```
+  ============================ LLM evals (qwen2:1.5b on the Hailo) ============================
+  classify: 13/27 correct (48%), LLM 1.4s on average
+    ok    1.4s  play      (want play          ) hightree please play fairy tale of new york
+    FAIL  1.4s  green     (want yellow        ) go like a banana
+  pipeline: 12/13 correct (92%), LLM 1.4s on average
+    ok   rules  spotify   (want spotify       ) High tree, can you play Omadon by Michael Field, please?
+  ```
+  These are evals, not pass/fail tests: a small model gets many of them wrong, so use the score to compare prompt or model changes rather than expecting 100%. Run them after changing the classify prompt (`INTENT_SYSTEM` and `INTENT_EXAMPLES` in `vision_voice_tree.py`) or the model, and compare the scores. `XMASTREE_LLM_MODEL` and `XMASTREE_LLM_HOST` choose a different model or server.
 
 #### 1. Check each part on its own
 
@@ -942,11 +983,11 @@ If it misses people or triggers on nothing, adjust the threshold with `--confide
 1. Face the camera from about 1–2 m away. Within a second or two the log shows `new face, remembered as visitor 1` and `asking visitor 1's name`, and the tree says "Hello! I don't think we've met... May I ask what your name is?".
 2. Answer with just your name, or "I'm <name>". The log shows `visitor 1 is now called <name>` and `[session] listening to <name>`, and the tree says "Lovely to meet you".
 3. Mumble something that isn't a name ("what?"). The tree asks once more ("Sorry, I didn't catch that. What's your name?"), then gives up until your next visit.
-4. Stay out of view for more than 60 s (or start with `--greet-after 10`), then come back. The tree says "Hello again, <name>!" and starts listening to you.
-5. With `-v`, every check logs the face it matched, its similarity, the next-best match and the face's width. The same person usually scores 0.6–0.95. The rules:
-   - **0.45 or more:** recognised. A new view is added to the face only at 0.5 or more.
+4. Stay out of view for more than 60 s (or start with `--greet-after 10`), then come back. The tree says "Hello again, <name>!" and starts listening to you. Come back sooner and it flashes white and says a short "Hi again, <name>." instead.
+5. With `-v`, every check logs the face it matched, its similarity, the next-best match and the face's width. The same person usually scores 0.4–0.95, lower in dim light. The rules:
+   - **0.38 or more:** recognised (SFace's own threshold is 0.363). A new view is added to the face at 0.45 or more; once it has 10, the oldest learned view is replaced, at most every 10 minutes. The first view, from when you were met, is always kept.
    - **Within 0.08 of the next-best face:** a close call, so the tree says a plain "Hello there!" with no name, and doesn't start listening.
-   - **Between 0.30 and 0.45:** probably someone known at a bad angle. The tree waits for a clearer view instead of saving a duplicate.
+   - **Between 0.30 and 0.38:** probably someone known at a bad angle. The tree waits for a clearer view instead of saving a duplicate.
    - **Below 0.30:** a stranger. Saved as new after two sightings in a row.
    - **Faces narrower than 70 pixels:** ignored. That covers people far away and faces in photos.
 
@@ -973,15 +1014,19 @@ Stand where the camera can see you, so the log shows `[session] listening to <na
 | "christmas tree sing" (or "sing a song") | Plays the song (3 min 51 s) through VLC while the LEDs sparkle |
 | "christmas tree speak" | Plays `speech.mp3` (about 3 s) with the LEDs off |
 | "christmas tree generate happy holidays everyone" | Speaks those words. With nothing after "generate", it says the default message. |
-| "stop" (or "be quiet", "shush", "enough") during the song, speech or a slow answer | Logs `stopping ... (voice: stop)` and the tree returns to its previous mode |
-| "christmas tree red" during the song | The song stops and the tree turns red |
+| "play Fairytale of New York", "can you play Last Christmas by Wham, please" | `command: spotify "..."`, "Playing ... by ...", then `[spotify] playing ...` and the track from the tree's speaker, LEDs sparkling. Needs [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md). |
+| "I'd like you to play." then, after a pause, "Ommadawn by Mike Oldfield" | `waiting for what to play...`, then it plays the second line |
+| "play some Christmas music" (or just "play" and nothing more) | A Christmas hits playlist |
+| "stop" (or "be quiet", "shush", "enough") during the song, Spotify, speech or a slow answer | Logs `stopping ... (voice: stop)` (and `[spotify] paused`) and the tree returns to its previous mode |
+| "turn blue" during the song or Spotify | The tree turns blue and the music keeps playing |
+| "christmas tree tell me a joke" during the song or Spotify | The music stops and the joke runs |
 | "make it blue" while the tree is speaking | Ignored: the log says to say "stop" first |
 
 Then step out of view. After 5 s the log shows `[session] stopped listening to <name> (they left)`, and "make it blue" is logged as `(nobody I know is in view, ignored)`. "christmas tree red" from out of view gets the polite "Sorry, I only take requests from friends I can see" (at most every 30 s).
 
 **Two things to check while audio is playing:**
 
-- **The song doesn't trigger commands.** Lyrics are logged as `while sing plays (say "christmas tree ..." to give a command, or "stop")`. With loud music the mic may struggle to hear you. If "stop" isn't recognised, speak closer to the ReSpeaker or lower the music with `--volume 50`.
+- **The song doesn't trigger commands.** Lyrics are logged as `while sing plays (say "christmas tree ..." to give a command, or "stop")` (or `while spotify plays`). A lyric that is just a colour ("blue") may change the lights; nothing else gets through. With loud music the mic may struggle to hear you. If "stop" isn't recognised, speak closer to the ReSpeaker or lower the music with `--volume 50`.
 - **A camera trigger during audio waits.** Walk into view during the song. The log shows `-> disco after audio finishes`, and the tree switches to disco when the song ends.
 
 #### 5. When something fails
@@ -1125,6 +1170,7 @@ Check the log for `[session] listening to <name>`. Without it, the tree doesn't 
 | Who can give commands | Anyone | Anyone (after "christmas tree") | People it recognises (plain speech); anyone with `--no-gate` |
 | LLM Options | N/A | GreenPT (cloud) or Ollama (fully local) | `hailo-ollama` models (e.g. `qwen2:1.5b`) |
 | Camera | ❌ No | ❌ No | ✅ Person detection triggers disco; faces are greeted, named and remembered |
+| Spotify | ❌ No | ❌ No | ✅ Optional: "play ..." on the Pi's Spotify Connect speaker (Premium, internet) |
 | Setup Complexity | Higher (AWS config) | Lower (model download) | Highest (HAT, camera, Hailo and Moonshine models) |
 | Cost | Pay-per-use AWS | Free (optional GreenPT API) or Free (Ollama local) | Free |
 | Latency | Network dependent | Local (faster) | Local; commands and jokes are instant, LLM answers take 1–5 s |

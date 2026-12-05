@@ -1,6 +1,6 @@
 # Spotify on the Raspberry Pi Christmas Tree
 
-This guide makes the Pi a Spotify Connect speaker called **Christmas Tree**, playing through the ReSpeaker, and lets Python (and later the tree) search Spotify and start playback on it with [`spotify_player.py`](spotify_player.py).
+This guide makes the Pi a Spotify Connect speaker called **Christmas Tree**, playing through the ReSpeaker, and lets the tree (or you, from the command line) search Spotify and start playback on it with [`spotify_player.py`](spotify_player.py). Once it's set up, you can say "play Fairytale of New York" to the tree: see [10. Ask the tree](#10-ask-the-tree).
 
 The speaker is **[Spotify Soloist](https://developer.spotify.com/documentation/soloist)**, Spotify's official headless Spotify Connect client.
 
@@ -176,7 +176,32 @@ Why a user service, not a system one: the tree plays through your PipeWire sessi
    python spotify_player.py status                        # what's playing, and where
    python spotify_player.py pause
    ```
-   Anything containing "playlist" searches playlists; "some music", "Christmas songs" or nothing plays a Christmas hits playlist; anything else plays the best-matching track. To use a different speaker name, change `--device-name` in the service and set `SPOTIFY_DEVICE_NAME` to the same name in `local.env`.
+   Anything containing "playlist" searches playlists; "some music", "Christmas songs" or nothing plays a Christmas hits playlist. Anything else plays Spotify's top track for it, or an album or artist if that matches what you asked for clearly better (useful when speech recognition mangles a title). To use a different speaker name, change `--device-name` in the service and set `SPOTIFY_DEVICE_NAME` to the same name in `local.env` (or start the tree with `--spotify-device`).
+
+## 10. Ask the tree
+
+Start `vision_voice_tree.py` as usual. It finds Spotify by itself, and the startup summary shows:
+
+```
+Spotify        : logged in, speaker 'Christmas Tree'
+```
+
+If it shows `off (...)` instead, the reason says which step to look at. `--no-spotify` turns Spotify off.
+
+Stand where the camera can see you, so the tree is listening to you, and start the sentence with "play":
+
+| Say | The tree |
+|---|---|
+| "play Fairytale of New York" | Says "Playing Fairytale of New York by The Pogues." and plays it, with the lights sparkling |
+| "can you play Last Christmas by Wham, please" / "please play Jingle Bell Rock" | The same; greetings in front ("Hi tree, ...") are fine |
+| "I'd like you to play." ... "Ommadawn by Mike Oldfield" | Waits 6 s after "play" and takes the next sentence as the title |
+| "play some Christmas music", or just "play" | A Christmas hits playlist |
+| "turn blue" while it plays | Changes the lights; the music keeps going |
+| "stop" | Pauses Spotify |
+
+Speech recognition often gets titles and names wrong, so the tree picks the closest match it can find and always plays something. Say titles clearly; adding the artist helps. The log shows what was heard (`command: spotify "..."`) and what played (`[spotify] playing ...`).
+
+The tree only knows about music it started. Music started from your phone plays fine, but the tree treats lyrics as ordinary speech. A hot restart of the tree pauses a track it started.
 
 ---
 
