@@ -1,6 +1,6 @@
 # Architecture Documentation: vision_voice_tree.py
 
-This document describes the architecture of `vision_voice_tree.py`, the Raspberry Pi 5 version of the voice-controlled Christmas tree. It adds Moonshine speech, an LLM on the AI HAT+ 2 (Hailo-10H) and CPU camera vision to the LED animations of the offline Vosk tree. The Vosk tree, `offline_voice_tree.py`, is documented in [ARCHITECTURE_OFFLINE.md](ARCHITECTURE_OFFLINE.md). Installation and hardware setup are in [RaspberryPi_AI.md](RaspberryPi_AI.md), Part 5.
+This document describes the architecture of `vision_voice_tree.py`, the Raspberry Pi 5 version of the voice-controlled Christmas tree. It adds Moonshine speech, an LLM on the AI HAT+ 2 (Hailo-10H) and CPU camera vision to the LED animations of the offline Vosk tree. The tree only takes requests from people it recognises, who can talk to it in plain English. The Vosk tree, `offline_voice_tree.py`, is documented in [ARCHITECTURE_OFFLINE.md](ARCHITECTURE_OFFLINE.md). Installation, testing and troubleshooting are in [README.md](README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera) and [RaspberryPi_AI.md](RaspberryPi_AI.md), Part 5.
 
 ---
 
@@ -8,37 +8,54 @@ This document describes the architecture of `vision_voice_tree.py`, the Raspberr
 
 1. [Overview](#overview)
 2. [System Architecture Diagram](#system-architecture-diagram)
-3. [Threads](#threads)
-4. [State and Mode Arbitration](#state-and-mode-arbitration)
-5. [Audio Requests and Interruption](#audio-requests-and-interruption)
-6. [Vision Pipeline](#vision-pipeline)
-7. [LLM on the Hailo-10H](#llm-on-the-hailo-10h)
-8. [Key Design Decisions](#key-design-decisions)
-9. [Configuration (Command Line)](#configuration-command-line)
-10. [Shutdown](#shutdown)
-11. [References](#references)
+3. [Processes and Threads](#processes-and-threads)
+4. [Who the Tree Listens To](#who-the-tree-listens-to)
+5. [Understanding Speech](#understanding-speech)
+6. [The Name Exchange](#the-name-exchange)
+7. [Questions and Answers](#questions-and-answers)
+8. [State and Mode Arbitration](#state-and-mode-arbitration)
+9. [Audio Requests and Interruption](#audio-requests-and-interruption)
+10. [Vision Pipeline](#vision-pipeline)
+11. [LED Output Process](#led-output-process)
+12. [Hot Update](#hot-update)
+13. [Key Design Decisions](#key-design-decisions)
+14. [Configuration (Command Line)](#configuration-command-line)
+15. [Shutdown](#shutdown)
+16. [References](#references)
 
 ---
 
 ## Overview
 
-`vision_voice_tree.py` is the Raspberry Pi 5 version of the tree. It keeps the LED animations and command vocabulary of `offline_voice_tree.py` (it imports `XmasTreeController`, `SUPPORTED_COLOURS` and the MP3 paths from it) but replaces the rest of the stack:
+`vision_voice_tree.py` keeps the LED animations of `offline_voice_tree.py` (it imports `XmasTreeController`, `SUPPORTED_COLOURS` and the MP3 paths from it) and replaces the rest:
 
 | Concern | offline_voice_tree.py ([ARCHITECTURE_OFFLINE.md](ARCHITECTURE_OFFLINE.md)) | vision_voice_tree.py |
 |---------|-----------------------|----------------------|
-| Speech-to-text | Vosk, constrained grammar | Moonshine `small-streaming` (CPU), free speech plus a regex wake word |
+| Speech-to-text | Vosk, constrained grammar | Moonshine `small-streaming` (CPU), free speech |
 | Text-to-speech | pyttsx3 / Piper | Moonshine TTS, voice `piper_en_US-lessac-medium` (CPU) |
-| LLM (joke, flatter) | GreenPT (cloud) or Ollama | `qwen2:1.5b` on the AI HAT+ 2 (Hailo-10H) via `hailo-ollama` |
+| Who can give commands | Anyone, after "christmas tree" | People the camera recognises, in plain speech (`--no-gate`: anyone, after "christmas tree") |
+| Understanding commands | Exact phrase "christmas tree &lt;command&gt;" | `tree_intents.py` rules, then the LLM for vague requests |
+| LLM | GreenPT (cloud) or Ollama, for joke and flatter | `qwen2:1.5b` on the Hailo-10H via `hailo-ollama`: questions, flattery, request classification |
 | Camera | none | NanoDet-Plus person detection and YuNet + SFace face recognition, both on the CPU with OpenCV |
-| LED output | `RGBXmasTree` directly | `BufferedTree`, which sends frames at most 20 times a second |
+| LED output | `RGBXmasTree` in the main process | `BufferedTree` in the main process, frames sent to `led_server.py`, a separate process |
 | Audio output | VLC to ALSA `plughw:X,0` | PipeWire when its default sink is the ReSpeaker, otherwise ALSA `plughw:X,0` |
-| Interrupting audio | not supported | "christmas tree stop" (and aliases) |
+| Interrupting audio | not supported | "stop" (and aliases) |
+| Code changes | restart by hand | hot update: reload or automatic restart |
 
-New behaviour:
+Source files:
 
-- **Person trigger:** when someone comes into view, the tree switches to disco.
-- **Face greetings:** recognised faces get a greeting by name. New faces are remembered in `faces.json` (128-number SFace embeddings, no photos). "christmas tree my name is &lt;name&gt;" names the face seen most recently, and "christmas tree forget me" deletes it.
-- **Free-text generate:** "christmas tree generate &lt;any words&gt;" speaks those words, since Moonshine is not limited to a grammar.
+| File | Role |
+|------|------|
+| `vision_voice_tree.py` | The application: threads, sessions, faces, audio, LLM, hot update |
+| `tree_intents.py` | Pure text processing: wake word, commands, names, questions, local answers, echo check. Reloaded in place by hot update |
+| `led_server.py` | LED output process: owns the GPIO pins and bit-bangs frames to the tree |
+| `offline_voice_tree.py` | `XmasTreeController` (the LED animations) and shared constants |
+| `moonshine_chat.py` | `MoonshineListener` (STT) and `MoonshineSpeaker` (TTS) |
+| `hailo_chat.py` | `HailoClient` for the `hailo-ollama` HTTP API |
+| `tree.py` | `RGBXmasTree` driver, used only inside `led_server.py` |
+| `faces.json` | Remembered faces: SFace embeddings, names, visit counts (not in git) |
+
+---
 
 ## System Architecture Diagram
 
@@ -55,133 +72,254 @@ flowchart LR
     end
 
     subgraph proc["vision_voice_tree.py process"]
-        main["main()<br/>argument parsing, startup,<br/>shutdown"]
-        state[("State<br/>mode, last_mode,<br/>audio_active, stop_event<br/>(lock-protected)")]
+        main["main()<br/>startup, shutdown,<br/>restart (os.execv)"]
+        state[("State<br/>LED mode, last_mode,<br/>audio_active (locked)")]
+        session[("Session<br/>named face being<br/>listened to")]
+        nameq[("NameQuestion<br/>face asked for its name,<br/>8 s answer window")]
 
         subgraph voiceT["voice thread"]
             listener["MoonshineListener<br/>STT small-streaming (CPU)"]
-            vr["VoiceRecognizer<br/>wake word regex, aliases,<br/>parse_command()"]
+            vr["VoiceRecognizer<br/>gate, follow-ups,<br/>dispatch"]
+            ti["tree_intents<br/>wake word, interpret(),<br/>extract_name(), is_echo()"]
         end
 
         subgraph camT["camera thread"]
-            pd["PersonDetector<br/>hysteresis: 2 frames in,<br/>5 s absent out"]
-            nano["NanoDetPersons<br/>NanoDet-Plus 416x416<br/>OpenCV DNN, 1 thread"]
-            fg["FaceGreeter<br/>YuNet detect + SFace embed"]
-            fm["FaceMemory<br/>cosine match, enrol,<br/>name, forget"]
+            pd["PersonDetector<br/>2 frames in, 5 s absent out"]
+            nano["NanoDetPersons<br/>NanoDet-Plus 416x416"]
+            fg["FaceGreeter<br/>YuNet + SFace"]
+            fm["FaceMemory<br/>match, enrol, name, forget"]
         end
 
         subgraph audioT["audio thread"]
-            ac["AudioController<br/>request queue, one at a time,<br/>interrupt event"]
-            brain["TreeBrain<br/>joke bank + few-shot LLM,<br/>flattery"]
+            ac["AudioController<br/>one request at a time,<br/>interrupt, filler"]
+            brain["TreeBrain<br/>classify, answer + history,<br/>joke bank, flattery"]
             tts["MoonshineSpeaker<br/>TTS (CPU)"]
             vlc["play_file()<br/>VLC: speech.mp3, song"]
         end
 
-        subgraph ledT["led threads"]
-            xtc["XmasTreeController<br/>(from offline_voice_tree.py)<br/>polls mode every 50 ms"]
-            bt["BufferedTree<br/>frame buffer, sends only<br/>changed frames, max 20 fps"]
+        subgraph ledT["LED threads"]
+            xtc["XmasTreeController<br/>(offline_voice_tree.py)<br/>draws mode every 50 ms"]
+            bt["BufferedTree<br/>sends changed frames,<br/>max 20 fps"]
         end
+
+        hot["HotUpdater thread<br/>watches source files<br/>every 2 s"]
     end
 
-    subgraph ext["Other local processes and files"]
+    subgraph ext["Other processes and files"]
+        ledsrv["led_server.py process<br/>lgpio pin factory,<br/>own GIL"]
         ollama["hailo-ollama server<br/>localhost:8000<br/>qwen2:1.5b, keep_alive -1"]
         pw["PipeWire / pulse<br/>(desktop volume)"]
         facesjson[("faces.json")]
-        models[("vision_models/<br/>NanoDet, YuNet, SFace ONNX")]
-        mp3s[("speech.mp3<br/>song MP3")]
+        src[("source files<br/>*.py")]
     end
 
-    user -- "christmas tree ..." --> mic
+    user -- "speech" --> mic
     user -- "walks into view" --> cam
     leds -- "lights" --> user
     spk -- "speech, music" --> user
 
     mic --> listener --> vr
+    vr <--> ti
+    vr -- "current()?" --> session
+    vr -- "awaiting()? answer" --> nameq
     vr -- "set_mode(colour, disco, phase, geebee)" --> state
-    vr -- "request(speak, sing, generate, joke, flatter)" --> ac
-    vr -- "stop_current()" --> ac
-    vr -- "my name is / forget me" --> fm
+    vr -- "request(answer, joke, sing...)<br/>stop_current()" --> ac
+    vr -- "classify vague request (10 s timeout)" --> brain
+    vr -- "set_name / forget" --> fm
 
-    cam --> pd
-    pd --> nano
-    pd -- "person appeared: set_mode(disco)" --> state
-    pd -- "frames, 0.5 s with a person, 2 s without" --> fg
+    cam --> pd --> nano
+    pd -- "person appeared: disco" --> state
+    pd -- "everyone left: close()" --> session
+    pd -- "frames: every 0.5 s with a person, 2 s without" --> fg
     fg <--> fm
-    fg -- "request(greet, text)" --> ac
+    fg -- "named face: recognised()" --> session
+    fg -- "new or unnamed face: asking()" --> nameq
+    fg -- "request(greet / ask_name)" --> ac
     fm <--> facesjson
-    models -. "loaded at start<br/>(downloaded on first run)" .-> nano
-    models -.-> fg
 
     ac -- "begin_audio / end_audio" --> state
+    ac -- "after asking: listen()" --> nameq
     ac --> brain
-    brain -- "HTTP /api/chat (streamed)" --> ollama
-    ollama --> hailo
-    ac --> tts
-    ac --> vlc
-    mp3s --> vlc
-    tts --> pw
-    vlc --> pw
+    brain -- "HTTP /api/chat (streamed)" --> ollama --> hailo
+    ac --> tts --> pw
+    ac --> vlc --> pw
     pw --> spk
-    tts -. "straight to the ReSpeaker when no PipeWire" .-> spk
-    vlc -. "plughw:X,0 when no PipeWire" .-> spk
+    tts -. "straight to the ReSpeaker<br/>when no PipeWire" .-> spk
+    vlc -. "plughw:X,0<br/>when no PipeWire" .-> spk
 
     state -- "mode" --> xtc
     xtc -- "pixel colours" --> bt
-    bt -- "SPI bit-bang" --> leds
+    bt -- "75-byte frames over a pipe" --> ledsrv
+    ledsrv -- "SPI bit-bang" --> leds
 
-    main -. "starts / stops" .-> voiceT
-    main -. "starts / stops" .-> camT
-    main -. "starts / stops" .-> audioT
-    main -. "starts / stops" .-> ledT
-    main -. "starts if not running" .-> ollama
+    src -. "mtime changes" .-> hot
+    hot -. "tree_intents.py: importlib.reload" .-> ti
+    hot -. "other files: restart" .-> main
+    main -. "starts / stops" .-> ledsrv
+    main -. "starts if not running,<br/>kept across restarts" .-> ollama
 ```
 
-Solid arrows are runtime data and control flow; dotted arrows are startup, model loading and fallback paths.
+Solid arrows are runtime data and control flow. Dotted arrows are startup, hot update and fallback paths.
 
-## Threads
+---
 
-| Thread | Class (vision_voice_tree.py) | Job | Waits on |
-|--------|------------------------------|-----|----------|
-| main | `main()` (1232-1377) | Parses arguments, chooses the audio output, builds every component, starts the threads, shuts down on CTRL-C | `time.sleep(1)` loop |
-| voice | `VoiceRecognizer` (1123-1225) | Reads finished lines from Moonshine, finds "christmas tree", maps aliases to commands, acts on them | `listener.listen(timeout=0.2)` |
-| camera | `PersonDetector` (597-733), with `FaceGreeter` (424-531) | Captures frames, runs person detection 2 times a second and face recognition on its own schedule, sets disco on arrival, asks for greetings | Picamera2 frames and its own timers |
-| audio | `AudioController` (999-1077) | Runs speak, sing, generate, greet, joke and flatter requests one at a time, setting the playback lighting mode | `requests.get(timeout=0.5)` |
-| led | `XmasTreeController` (offline_voice_tree.py) | Draws the current mode into the pixel buffer every 50 ms | `state.mode` |
-| leds | `BufferedTree` (213-286) | Sends the buffered frame to the LEDs at most 20 times a second, only when it changed | `_closed.wait(period)` |
-| llm-warm-up | `TreeBrain.warm_up` (834-843) | Loads the model onto the Hailo at startup (about 10 s) so the first joke is quick | one-off |
+## Processes and Threads
 
-Moonshine also runs its own capture and decode threads inside `MoonshineListener` (moonshine_chat.py).
+**Processes:**
+
+| Process | Started by | Job |
+|---------|-----------|-----|
+| `vision_voice_tree.py` | You (or `rc.local`) | Everything except LED output and the LLM |
+| `led_server.py` | `BufferedTree`, in its own session so CTRL-C doesn't reach it | Owns GPIO12/25 and bit-bangs frames to the LEDs |
+| `hailo-ollama` | `TreeBrain.ensure_server()` if it isn't already running | Serves the LLM on the Hailo-10H |
+
+**Threads in the main process** (each has its OS thread name set to its Python name by `name_native_threads()`, so `top -H -p <pid>` shows them):
+
+| Thread | Class | Job | Waits on |
+|--------|-------|-----|----------|
+| `MainThread` | `main()` | Builds everything, starts the threads, waits for CTRL-C or a restart request | `restart.wait(1)` |
+| `voice` | `VoiceRecognizer` | Reads finished lines from Moonshine, decides who is speaking and what they want, dispatches | `listener.listen(timeout=0.2)` |
+| `camera` | `PersonDetector` with `FaceGreeter` | Person detection 2 times a second, face recognition on its own schedule, sessions and name questions | Picamera2 frames, its own timers |
+| `audio` | `AudioController` | Runs greet, ask_name, answer, joke, flatter, generate, speak and sing one at a time | `requests.get(timeout=0.5)` |
+| `llm-reply` | started by `AudioController._think()` | Runs one LLM reply in the background so the audio thread can say a filler line | one-off per request |
+| (unnamed) | `XmasTreeController` | Draws the current mode into the pixel buffer every 50 ms | `state.mode` |
+| `leds` | `BufferedTree` | Writes changed frames to `led_server.py`, at most 20 a second | `_closed.wait(period)` |
+| `hot-update` | `HotUpdater` | Checks source file modification times every 2 s | `stop_event.wait(2)` |
+| `llm-warm-up` | `TreeBrain.warm_up` | Loads the model onto the Hailo at startup (about 10 s) | one-off |
+
+Moonshine runs its own capture callback and `MicTranscriberWorker` thread inside `MoonshineListener`, and Picamera2 runs `CameraManager` threads.
+
+---
+
+## Who the Tree Listens To
+
+A `Session` records the named face the tree is listening to.
+
+- **Opens:** `FaceGreeter` calls `session.recognised(face)` on every sighting of a recognised face that has a name (not on close calls between two faces). The log shows `[session] listening to Mal`.
+- **Stays open:** while the face was seen in the last 15 s, or for up to 120 s since it was last seen while the person detector still sees someone (the person may have turned away).
+- **Closes:** when `PersonDetector` decides everyone has left (5 s with no person), when the face is forgotten, or when it hasn't been seen for too long.
+
+`VoiceRecognizer.handle()` applies the gate to every line:
+
+| Situation | Plain speech ("make it red") | After "christmas tree" |
+|-----------|------------------------------|------------------------|
+| A session is open | Acted on | Acted on |
+| No session (gated) | Ignored | Polite refusal ("Sorry, I only take requests from friends I can see..."), at most every 30 s |
+| `--no-gate`, or no face recognition | Ignored | Acted on |
+
+Always allowed: "stop"; the answer to "what's your name?"; and "my name is ..." for a face seen in the last 30 s that has no name yet (someone who missed the question). Renaming a named face and "forget me" need a session, so nobody can rename or delete someone else.
+
+---
+
+## Understanding Speech
+
+```
+Moonshine line
+  → normalise() (lowercase, no punctuation)
+  → echo check: within 1.5 s of the tree speaking and ≥60% of its words match what it said → ignore
+  → wake_split(): "christmas tree" (or "...trees", "...three") present? explicit : implicit
+  → awaiting a name? → _take_name()
+  → interpret(rest, explicit)          (tree_intents.py)
+  → gate (see above)
+  → follow-up window: just answered a question → treat as a question
+  → still unknown and (explicit or looks like a request) → TreeBrain.classify() (LLM, 10 s timeout)
+  → still unknown and explicit → treat as chat for the LLM
+  → dispatch: set_mode / audio.request / face command
+```
+
+`interpret()` returns `(command, extra)` or `None`. In order:
+
+1. **Stop and face commands anywhere:** "stop", "be quiet", "stop the music"...; "forget me"; "my name is / call me ...".
+2. **The original form**, when explicit or 3 words or fewer: the first word or alias is a command ("red", "disco please", "sing a song"). "say" and "read" are only aliases after the wake word, because they are common words.
+3. **Activities anywhere:** "joke" / "make me laugh", "flatter" / "compliment" / "say something nice", "sing" / "play some music".
+4. **Colours and modes**, when explicit, or the sentence has a request cue (make, change, turn, set, can, please, lights...) or is 3 words or fewer, and isn't a plain question ("what colour is a robin?" is a question). Synonyms map to the ten colours (grey → white, gold → yellow, "lights off" → black). Two different colours in one sentence is ambiguous and goes to the LLM.
+5. **Questions:** starts with what/why/how/is/can/tell me..., or Moonshine ended it with "?" → `ask`.
+
+`TreeBrain.classify()` asks the LLM few-shot (12 examples) for one word from the command list, `question` or `none`, with temperature 0 and at most 4 tokens. Anything not in the list is treated as "not a request".
+
+---
+
+## The Name Exchange
+
+```mermaid
+sequenceDiagram
+    participant C as camera thread (FaceGreeter)
+    participant N as NameQuestion
+    participant A as audio thread
+    participant V as voice thread
+    participant M as FaceMemory
+    participant S as Session
+
+    C->>M: enrol(feature) after 2 sightings → visitor N
+    C->>N: asking(face id) (one face at a time)
+    C->>A: request("ask_name", "Hello! ... May I ask what your name is?")
+    A->>A: speak the question
+    A->>N: listen() → 8 s answer window opens
+    V->>N: awaiting() → face id
+    V->>V: extract_name("I'm Sarah") → "Sarah"
+    V->>M: set_name(face, "Sarah")
+    V->>S: recognised(face) → session opens
+    V->>A: request("greet", "Lovely to meet you, Sarah! ...")
+```
+
+- The name is attached to the face that was asked, not to whoever was seen last, so two people in view can't get mixed up.
+- If the line heard isn't a name ("what?"), the tree asks once more, then gives up until the next visit.
+- `extract_name()` accepts "Sarah", "I'm Sarah", "it's Sarah", "call me Sarah", "my name is Mary Jane and ...". It keeps at most two words, stops at filler words and rejects non-names (yes, no, hello, colours, commands).
+- Recognised faces without a name are asked again on their next visit (more than `--greet-after` seconds away).
+
+---
+
+## Questions and Answers
+
+`AudioController` handles an `answer` request with `self._think(lambda: brain.answer(text, name))`:
+
+1. **Local answers first** (`tree_intents.local_answer`, no LLM): news and weather get an honest "I don't have an internet connection"; time, date and "how many sleeps until Christmas" come from the clock. The small offline model would otherwise make these up.
+2. **Otherwise the LLM**, with a system prompt that says it's a cheerful Christmas tree, answers in one to three spoken sentences, and has no internet so mustn't invent recent events. The person's name is added when known.
+3. **Conversation memory:** the last 3 question/answer pairs go in as earlier turns. The memory clears when a different person asks or after 5 minutes idle.
+4. **Follow-ups:** for 12 s after an answer, `VoiceRecognizer` treats any line from the session person that isn't a command as a follow-up question, so "the headlines" or "tell me more" work.
+5. **Filler:** `_think()` runs the reply in an `llm-reply` thread. If it hasn't finished within 1.2 s, the tree says "Hmm, let me think." (or a variant) while waiting. Local answers and bank jokes return at once and get no filler. "stop" drops the reply.
+6. `_clean_reply()` strips `<think>` blocks, markdown and quotes, and limits answers to 55 words.
+
+---
 
 ## State and Mode Arbitration
 
-`State` (159-206) is shared by every thread. Unlike the Vosk version, every change goes through a lock and is logged with its reason:
+`State` is shared by every thread, and every change goes through a lock and is logged with its reason:
 
-- `set_mode(mode, reason)`: called by voice commands and the camera. During audio playback the request is saved in `last_mode` and applied when playback ends.
-- `begin_audio(display_mode, reason)`: saves the current mode and switches to a playback mode. `sparkle` for sing, joke and flatter; `idle` (LEDs off) for speak and generate; `None` (no change) for greetings.
+- `set_mode(mode, reason)`: voice commands and the camera. During audio playback the request is saved in `last_mode` and applied when playback ends.
+- `begin_audio(display_mode, reason)`: saves the current mode and switches to a playback mode: `sparkle` for sing, joke, flatter and answer; `idle` (LEDs off) for speak and generate; `None` (no change) for greet and ask_name.
 - `end_audio()`: restores `last_mode`.
 
 The camera only changes the mode when a person *arrives*, so a voice command given while someone is in view stays in effect.
 
+---
+
 ## Audio Requests and Interruption
 
-`AudioController` takes `(kind, text)` requests from the voice and camera threads:
+`AudioController` takes `(kind, text, name)` requests from the voice and camera threads and runs them one at a time:
 
-| Kind | Source | Action | Lights during playback |
-|------|--------|--------|------------------------|
+| Kind | Source | Action | Lights |
+|------|--------|--------|--------|
+| `greet` | camera, face commands, refusals | TTS of the text | unchanged |
+| `ask_name` | camera, name retry | TTS of the question, then `NameQuestion.listen()` | unchanged |
+| `answer` | voice | Local answer or LLM reply (with filler if slow), then TTS | sparkle |
+| `joke` | voice | `TreeBrain.joke()` (with filler if slow), then TTS | sparkle |
+| `flatter` | voice | `TreeBrain.flattery()` (with filler if slow), then TTS | sparkle |
+| `generate` | voice | TTS of the words after "generate", or the default message | idle |
 | `speak` | voice | VLC plays `speech.mp3` for `DEFAULT_SPEECH_DURATION` | idle |
 | `sing` | voice | VLC plays the song | sparkle |
-| `generate` | voice | Moonshine TTS says the words after "generate", or the default message | idle |
-| `joke` | voice | `TreeBrain.joke()`, then TTS | sparkle |
-| `flatter` | voice | `TreeBrain.flattery()`, then TTS | sparkle |
-| `greet` | camera, face commands | TTS of the greeting | unchanged |
+
+It keeps `busy` (the running kind), `last_kind`, `quiet_since` and `last_said` for the voice thread's decisions.
 
 The microphone stays open during playback, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out:
 
-- "christmas tree stop" (or "be quiet", "shush", "enough"...) calls `stop_current()`, which sets the `interrupt` event (checked by `play_file`) and calls `speaker.stop_talking()`.
-- During `speak` or `sing`, any other command also stops the music and then runs.
-- While the tree is talking (generate, joke, flatter, greet), only "stop" works, because the tree's own words may contain "Christmas tree".
-- Lines heard within 1.5 s after the tree stops talking are ignored as probable echo (`ECHO_GUARD_S`).
-- "Christmas tree." followed within 4 s by "Red." counts as one command (`WAKE_MEMORY_S`).
+- "stop" (or "be quiet", "shush", "enough"...) calls `stop_current()`, which sets the `interrupt` event (checked by `play_file()` and `_think()`) and calls `speaker.stop_talking()`.
+- During `speak` or `sing`, a command after "christmas tree" stops the music and then runs. Plain speech other than "stop" is ignored, so lyrics can't trigger commands.
+- While the tree is talking, only "stop" works.
+- A line finishing within 1.5 s after the tree stops talking is ignored if at least 60% of its words appear in what the tree just said (`is_echo`). Unlike a blanket time guard, a quick reply such as a name still gets through.
+- "Christmas tree." followed within 4 s by "Red." counts as one command.
+
+---
 
 ## Vision Pipeline
 
@@ -189,10 +327,11 @@ The microphone stays open during playback, and the ReSpeaker's echo cancellation
 Picamera2 frame (1280x720, BGRA)
  ├─ every 0.5 s (--fps 2) ─▶ NanoDetPersons.people()  ─▶ PersonDetector._update()
  │                            416x416 letterbox, COCO        2 frames in a row → "appeared" → disco
- │                            class 0, NMS                   5 s with none → "left"
+ │                            class 0, NMS                   5 s with none → "left" → session closed
  └─ every 0.5 s with a person, 2 s without ─▶ FaceGreeter.process()
                               resize 640x360 → YuNet → faces ≥ 70 px wide
                               → SFace alignCrop + feature → FaceMemory.match()
+                              → greet / ask name / session.recognised()
 ```
 
 Face decisions use SFace cosine similarity, with stricter thresholds than OpenCV's 0.363 default:
@@ -202,30 +341,55 @@ Face decisions use SFace cosine similarity, with stricter thresholds than OpenCV
 | `FACE_MATCH` | 0.45 | At or above: recognised as that face |
 | `FACE_LEARN` | 0.50 | At or above (and below 0.8): store this view as an extra embedding, up to 10 per face |
 | `FACE_STRANGER` | 0.30 | Below: a stranger; enrolled after two matching sightings within 3 s |
-| `FACE_MARGIN` | 0.08 | The best match must beat the next best by this much, or the tree says a nameless "Hello there!" |
+| `FACE_MARGIN` | 0.08 | The best match must beat the next best by this much, or the tree says a nameless "Hello there!" and doesn't open a session |
 
-Between `FACE_STRANGER` and `FACE_MATCH` the face is probably someone known at a bad angle, so nothing is saved. A known face is greeted again after `--greet-after` seconds (default 60) out of view. Greetings are skipped while `speak` or `sing` is playing.
+Between `FACE_STRANGER` and `FACE_MATCH` the face is probably someone known at a bad angle, so nothing is saved. A known face is greeted again after `--greet-after` seconds (default 60) out of view. Greetings and name questions are skipped while `speak` or `sing` is playing. `faces.json` is written atomically (temporary file, then `replace`).
 
-`faces.json` is written atomically (temporary file, then `replace`).
+---
 
-## LLM on the Hailo-10H
+## LED Output Process
 
-`TreeBrain` (779-923) talks to `hailo-ollama` over HTTP through `HailoClient` (hailo_chat.py):
+`XmasTreeController` sets LEDs one at a time, 20 times a second. `tree.py` sends the whole 25-LED frame for every change, bit by bit from Python, because GPIO12/25 aren't hardware SPI pins.
 
-- `ensure_server()` checks `/api/version` and starts `hailo-ollama` itself unless `--no-llm-autostart` is given. If it isn't reachable, joke and flatter fall back to built-in lines.
-- `keep_alive = -1` keeps the model loaded, so after warm-up replies take about a second instead of an 11-15 s reload.
-- A model as small as qwen2:1.5b copies examples better than it follows instructions, so requests are **few-shot**: several bank jokes or example compliments go in as earlier conversation turns.
-- `--jokes bank` (default) always tells a joke from the 38-joke `JOKE_BANK`, without repeats until all have been told. `mix` uses the LLM a quarter of the time, and `llm` always tries the LLM first. An LLM joke must be a question plus a punchline of at most 30 words and must not repeat a recent joke, or the bank is used.
-- `_clean_reply()` strips `<think>` blocks, markdown and quotes, and limits the reply to 70 words before it is spoken.
+1. **`BufferedTree`** stands in for `RGBXmasTree` inside the controller. Changes go into a buffer, and the `leds` thread sends the buffer at most 20 times a second, only when the whole frame changed. That cut about 520 transfers a second to at most 20.
+2. **`led_server.py`** does the sending. Even 20 frames a second kept the main process's GIL busy: `py-spy --gil` showed the LED thread holding it 93% of the time, so the microphone callback ran late and PortAudio reported "input overflow". Now:
+   - `BufferedTree` writes each frame to the server's stdin as 75 bytes (R, G, B per LED, 0–255).
+   - The server skips to the newest frame if several are waiting, and sends it with gpiozero's native `lgpio` pin factory (cheaper per write than the RPi.GPIO compatibility layer `tree.py` selects; it falls back to that layer if `lgpio` is unavailable).
+   - End of input (the tree closed the pipe or died) turns the LEDs off and exits the server.
+   - The server runs in its own session, so CTRL-C in the terminal reaches only the tree, which then shuts the server down in order.
+
+Afterwards the main process held the GIL in 14 samples over 20 s instead of 259, and the overflows stopped. The LED process uses about 20% of one core in disco.
+
+---
+
+## Hot Update
+
+`HotUpdater` watches `vision_voice_tree.py`, `tree_intents.py`, `offline_voice_tree.py`, `moonshine_chat.py`, `hailo_chat.py`, `tree.py` and `led_server.py`:
+
+1. Every 2 s it compares modification times. On a change it waits 0.5 s for the editor to finish writing.
+2. It compiles each changed file with `compile()`. A file that doesn't compile is logged and ignored until it is saved again.
+3. **Only `tree_intents.py` changed:** `importlib.reload(tree_intents)`. `vision_voice_tree.py` refers to it only as `intents.<name>`, so the next line heard uses the new rules. Nothing is interrupted.
+4. **Anything else changed:** it sets the `restart` event. `main()` leaves its wait loop and runs the normal shutdown, then calls `os.execv()` to re-run the script with the same arguments. The process ID stays the same.
+5. **`hailo-ollama` survives restarts.** `TreeBrain.close(keep_server=True)` leaves it running with the model loaded and passes its PID to the new process in `XMASTREE_HAILO_OLLAMA_PID`, so the final exit still stops it.
+
+A restart takes about a minute, mostly reloading Moonshine and the camera. `--no-hot-update` turns the watcher off.
+
+---
 
 ## Key Design Decisions
 
-1. **Only hailo-ollama opens the Hailo.** The Hailo-10H serves one process at a time. Sharing it between person detection and the LLM meant reloading the LLM for every joke (11-15 s), and closing HailoRT during shutdown sometimes wedged the chip until a reboot. Vision moved to the CPU.
-2. **NanoDet-Plus for people, faces as a second stage.** NanoDet-Plus takes about 150 ms of CPU per frame (YOLOX-s took several times longer) and finds people from any side, including from behind, which face detection cannot. Face recognition runs more often while a person is present.
-3. **`cv2.setNumThreads(1)`.** OpenCV's thread pool cost about 40% more CPU time per check, and Moonshine needs the cores while someone is talking.
-4. **BufferedTree.** `tree.py` sends the whole frame on every pixel change, and GPIO12/25 are bit-banged from Python. Per-pixel updates from `XmasTreeController` came to about 520 transfers a second and most of a CPU core. Buffering and sending only changed frames removes almost all of that.
-5. **PipeWire output when available.** Playing through PipeWire lets the desktop volume control apply. Under `rc.local` (root, no PipeWire), or when the default sink isn't the ReSpeaker, output goes straight to ALSA `plughw:X,0`. `--audio-out` forces either choice.
-6. **Embeddings, not photos.** `faces.json` holds only SFace feature vectors, names and visit counts.
+1. **Only hailo-ollama opens the Hailo.** The Hailo-10H serves one process at a time. Sharing it between person detection and the LLM meant reloading the LLM for every request (11–15 s), and closing HailoRT during shutdown sometimes wedged the chip until a reboot. Vision moved to the CPU.
+2. **Face recognition gates the voice.** Without a wake word, the tree must decide who it's talking to. Tying commands to a recognised, named face lets regulars talk naturally while strangers and the TV are ignored. It decides who the tree listens to; it isn't security, since a photo or lookalike could pass.
+3. **Rules first, LLM second.** Most requests contain a colour or command word, and rules answer them instantly and predictably. The LLM (about 1 s for classification) only sees what the rules can't place, and its answer is checked against the command list.
+4. **Text understanding in its own module.** `tree_intents.py` has no hardware dependencies, so it can be tested anywhere (`python tree_intents.py "change colour to red"`) and reloaded live.
+5. **Local answers for what the LLM can't know.** An offline 1.5B model confidently invents news and weather. Answering those (and the clock-based questions) locally is honest and instant.
+6. **LED bit-banging out of process.** The GIL, not CPU, was the bottleneck: the mic callback needs it briefly and often. A separate process was simpler and more robust than making the bit-banging faster.
+7. **NanoDet-Plus for people, faces as a second stage.** NanoDet-Plus takes about 150 ms of CPU per frame and finds people from any side. Face recognition runs more often while a person is present. OpenCV runs single-threaded (`cv2.setNumThreads(1)`): its thread pool cost about 40% more CPU per check, and Moonshine needs the cores while someone is talking.
+8. **Restart rather than reload for most code.** Reloading modules that own threads, the camera, the mic and GPIO is fragile. A clean shutdown and `os.execv()` reuses the tested startup path; only the pure `tree_intents.py` is reloaded in place.
+9. **PipeWire output when available.** Playing through PipeWire lets the desktop volume control apply. Under `rc.local` (root, no PipeWire), or when the default sink isn't the ReSpeaker, output goes straight to ALSA `plughw:X,0`.
+10. **Embeddings, not photos.** `faces.json` holds only SFace feature vectors, names and visit counts.
+
+---
 
 ## Configuration (Command Line)
 
@@ -239,20 +403,33 @@ Between `FACE_STRANGER` and `FACE_MATCH` the face is probably someone known at a
 | `--llm-model`, `--llm-host` | `qwen2:1.5b`, `http://localhost:8000` | hailo-ollama model and URL |
 | `--no-llm-autostart` | off | Don't start hailo-ollama |
 | `--jokes` | `bank` | `bank`, `mix` or `llm` |
-| `--no-camera`, `--no-faces` | off | Disable all vision, or just faces |
+| `--no-camera`, `--no-faces` | off | Disable all vision, or just faces (both also turn off the session gate) |
 | `--confidence` | 0.5 | Minimum person confidence |
-| `--absent-seconds` | 5 | Seconds with nobody in view before a person counts as gone |
+| `--absent-seconds` | 5 | Seconds with nobody in view before a person counts as gone (and the session closes) |
 | `--fps` | 2 | Person checks per second |
 | `--face-memory` | `faces.json` | Face memory file |
-| `--greet-after` | 60 | Seconds out of view before a face is greeted again |
-| `--brightness` | 0.1 | LED brightness |
+| `--greet-after` | 60 | Seconds out of view before a face is greeted (or asked its name) again |
+| `--brightness` | 0.1 | LED brightness, passed to `led_server.py` |
+| `--no-gate` | off | Anyone can give commands, after "christmas tree" |
+| `--no-hot-update` | off | Don't watch the source files |
 | `-v`, `--verbose` | off | Log every detection and face match |
 
 `JOKE_TEXT` in the environment overrides every joke, as in `offline_voice_tree.py`.
 
+Tuning constants in the code: `Session.linger` (15 s) and `max_age` (120 s); `NameQuestion.WINDOW` (8 s); `VoiceRecognizer.FOLLOW_UP_S` (12 s), `ECHO_GUARD_S` (1.5 s), `WAKE_MEMORY_S` (4 s) and `REFUSAL_EVERY_S` (30 s); `AudioController.FILLER_AFTER_S` (1.2 s); `TreeBrain.HISTORY_TURNS` (3) and `HISTORY_FORGET_S` (300 s).
+
+---
+
 ## Shutdown
 
-On CTRL-C, `main()` sets `stop_event`, calls `audio.stop_current()` to cut off speech or music, joins the voice, audio, camera and LED threads (5 s each), then stops the Moonshine listener and speaker, terminates `hailo-ollama` if the tree started it, and closes the LEDs. The camera thread stops and closes Picamera2 in its own `finally` block.
+On CTRL-C, or a hot-update restart, `main()`:
+
+1. sets `stop_event` and calls `audio.stop_current()` to cut off speech or music;
+2. joins the voice, audio, camera, LED and hot-update threads (5 s each). The camera thread stops and closes Picamera2 in its own `finally` block;
+3. stops the Moonshine listener and speaker;
+4. stops `hailo-ollama` if the tree started it, unless this is a restart;
+5. closes `BufferedTree`, which closes the pipe to `led_server.py`, so the LEDs turn off and the server exits;
+6. on a restart, calls `os.execv()` to run the script again.
 
 ---
 
@@ -261,12 +438,5 @@ On CTRL-C, `main()` sets `stop_event`, calls `audio.stop_current()` to cut off s
 - **Moonshine Voice**: https://github.com/moonshine-ai/moonshine
 - **OpenCV Zoo (NanoDet-Plus, YuNet, SFace)**: https://github.com/opencv/opencv_zoo
 - **Picamera2**: https://github.com/raspberrypi/picamera2
-
-### Source Files
-
-- `vision_voice_tree.py` (lines 1-1381): Main application
-- `offline_voice_tree.py`: `XmasTreeController`, colours and MP3 paths reused from the Vosk tree
-- `moonshine_chat.py`: Moonshine STT (`MoonshineListener`) and TTS (`MoonshineSpeaker`) wrappers
-- `hailo_chat.py`: `HailoClient` for the hailo-ollama HTTP API
-- `tree.py`: Hardware driver (`RGBXmasTree`)
-- `RaspberryPi_AI.md`: Pi 5 AI setup; Part 5 covers this tree
+- **gpiozero pin factories**: https://gpiozero.readthedocs.io/en/stable/api_pins.html
+- **py-spy** (used to find the GIL contention): https://github.com/benfred/py-spy

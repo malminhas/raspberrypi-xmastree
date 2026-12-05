@@ -2,6 +2,8 @@
 
 This document describes the architecture of the offline voice-controlled Raspberry Pi Christmas Tree system using the C4 model (Context, Containers, Components, and Code). The C4 model provides a hierarchical view of the system architecture, from high-level context to low-level implementation details.
 
+The Raspberry Pi 5 tree, `vision_voice_tree.py`, reuses this tree's `XmasTreeController` LED animations and command vocabulary but replaces speech, the LLM, audio and LED output, and adds the camera. It is documented separately in [ARCHITECTURE_VISION.md](ARCHITECTURE_VISION.md).
+
 ---
 
 ## Table of Contents

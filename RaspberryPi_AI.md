@@ -4,7 +4,7 @@ Notes on setting up a Raspberry Pi 5 for fully local AI: a large language model 
 
 - [`hailo_chat.py`](hailo_chat.py): LLM client for the Hailo-10H
 - [`moonshine_chat.py`](moonshine_chat.py): Moonshine speech-to-text and text-to-speech
-- [`vision_voice_tree.py`](vision_voice_tree.py): the tree that combines both with camera person detection and face greetings on the CPU (see [Part 5](#part-5-vision_voice_treepy-voice-llm-and-camera-together))
+- [`vision_voice_tree.py`](vision_voice_tree.py): the tree that combines both with camera person detection and face recognition on the CPU. People it recognises can talk to it naturally and ask it questions (see [Part 5](#part-5-vision_voice_treepy-voice-llm-and-camera-together))
 
 Everything below was set up and measured on the system in [Reference system](#reference-system).
 
@@ -347,12 +347,17 @@ Other options:
 
 [`vision_voice_tree.py`](vision_voice_tree.py) is the tree suggested in the earlier next steps. It builds on `offline_voice_tree.py`, reusing its LED animations and command words:
 
-- `MoonshineListener` hears "christmas tree <command>". Transcripts are lowercased and stripped of punctuation before matching, and common mishearings such as "Christmas three" are accepted.
+- `MoonshineListener` transcribes free speech. [`tree_intents.py`](tree_intents.py) turns it into commands ("change colour to red"), names ("I'm Sarah") or questions. Transcripts are lowercased and stripped of punctuation before matching, and common mishearings such as "Christmas three" are accepted.
+- The tree only takes requests from people the camera recognises by name, and they don't need to say "christmas tree". New people are asked their name. `--no-gate` restores the old behaviour: anyone, after "christmas tree".
 - `MoonshineSpeaker` speaks `generate`, jokes, flattery and greetings. VLC plays the `speak` and `sing` MP3s. Both go through PipeWire when it's running (falling back to the ReSpeaker directly, `plughw:N,0` for VLC).
-- Jokes come from a bank of 38 proven Christmas puns. `HailoClient` gets flattery from `qwen2:1.5b`, prompted with a few example compliments. With `--jokes llm` it writes jokes too, but `qwen2:1.5b` couldn't manage the wordplay, even with bank jokes as examples.
+- `HailoClient` sends questions to `qwen2:1.5b`, with the last few exchanges as context, and classifies requests the rules can't place ("make it look like a fire engine" → red). News, weather, time and date are answered without the LLM, because an offline model would make them up. Jokes come from a bank of 38 proven Christmas puns. Flattery comes from `qwen2:1.5b`, prompted with a few example compliments. With `--jokes llm` it writes jokes too, but `qwen2:1.5b` couldn't manage the wordplay, even with bank jokes as examples.
 - The LLM is loaded at startup and kept loaded (`keep_alive: -1`). Without that, `hailo-ollama` appears to unload a model left idle for a few minutes, like Ollama, and the next request took about 12 s.
 - A `PersonDetector` thread runs NanoDet-Plus on camera frames (CPU) and switches the tree to disco when someone arrives. It also hands frames to `FaceGreeter`, which recognises faces with YuNet + SFace and says hello.
-- Every change is logged with a timestamp and a tag: `[voice]`, `[mode]`, `[camera]`, `[face]`, `[llm]` or `[audio]`.
+- LED frames go to [`led_server.py`](led_server.py), a separate process, so the bit-banged LED output can't hold Python's global lock while the microphone needs it (that caused "input overflow").
+- The tree watches its own source files: `tree_intents.py` is reloaded in place, and any other change makes it restart itself, keeping `hailo-ollama` loaded.
+- Every change is logged with a timestamp and a tag: `[voice]`, `[session]`, `[mode]`, `[camera]`, `[face]`, `[llm]`, `[audio]`, `[update]` or `[leds]`.
+
+The design is described in [ARCHITECTURE_VISION.md](ARCHITECTURE_VISION.md).
 
 Usage and options are in the [README](README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
 
@@ -360,8 +365,12 @@ Usage and options are in the [README](README.md#vision_voice_treepy---ai-hat-2-m
 
 Only the LLM runs on the Hailo-10H, so only commands that need generated text use it. Everything else, including speech recognition and all the camera work, runs on the CPU:
 
-| Command (after "christmas tree") | What does the work | Runs on |
+| Request (from a recognised person, or after "christmas tree") | What does the work | Runs on |
 |---|---|---|
+| Questions ("why is the sky blue?") and follow-ups | `qwen2:1.5b` via `hailo-ollama`, with the last 3 exchanges as context | **AI HAT+ 2 (Hailo-10H)** |
+| News, weather, time, date, "sleeps until Christmas" | `tree_intents.local_answer`: honest "no internet" answers, or the clock | CPU |
+| Vague requests ("make it look like a fire engine") | `qwen2:1.5b` picks one command word | **AI HAT+ 2** |
+| Plain requests ("change colour to red", "tell me a joke") | `tree_intents.interpret` word rules | CPU |
 | `flatter` | `qwen2:1.5b` via `hailo-ollama`, prompted with a few example compliments | **AI HAT+ 2 (Hailo-10H)** |
 | `joke` | The joke bank by default. With `--jokes llm`, `qwen2:1.5b` writes the joke, with 6 bank jokes as examples and a bank joke if its reply isn't usable. With `--jokes mix`, the LLM about a quarter of the time. | CPU by default; **AI HAT+ 2** with `--jokes llm` or `mix` |
 | colours (`red`, `green`, …), `disco`, `phase`, `gb` | LED animation code | CPU |
@@ -372,7 +381,7 @@ Only the LLM runs on the Hailo-10H, so only commands that need generated text us
 | *(hearing every command)* | Moonshine speech-to-text | CPU |
 | *(walking into view: disco, greetings)* | NanoDet-Plus, YuNet + SFace, Moonshine text-to-speech | CPU |
 
-At startup the tree also sends one short request to load `qwen2:1.5b` onto the Hailo (about 10 s), so the first `flatter` is quick. With the default `--jokes bank`, `flatter` is the only command that uses the AI HAT. If `hailo-ollama` isn't running, `flatter` and LLM jokes fall back to built-in lines, and nothing else changes.
+At startup the tree also sends one short request to load `qwen2:1.5b` onto the Hailo (about 10 s), so the first LLM reply is quick. If `hailo-ollama` isn't running, questions get an apology, `flatter` and LLM jokes fall back to built-in lines, vague requests aren't understood, and everything else works as normal.
 
 ### Person detection on the Hailo (earlier version)
 
@@ -452,5 +461,5 @@ Moonshine speech-to-text still uses up to about 3 cores while someone is speakin
 
 - ~~Combine `MoonshineListener` → `HailoClient` → `MoonshineSpeaker` into a new voice-controlled tree.~~ Done in [`vision_voice_tree.py`](vision_voice_tree.py), with camera-triggered disco added.
 - ~~Make jokes near-instant.~~ Done by moving person detection to the CPU, so the LLM stays loaded on the Hailo.
-- Pass free speech to the LLM ("christmas tree, what's your favourite carol?") now that Moonshine captures it.
+- ~~Pass free speech to the LLM ("christmas tree, what's your favourite carol?") now that Moonshine captures it.~~ Done: recognised people can ask questions and give requests in plain English.
 - Optionally benchmark Hailo's Whisper Speech2Text against Moonshine.

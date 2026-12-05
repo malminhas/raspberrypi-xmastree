@@ -12,7 +12,7 @@ The project includes four main scripts:
 
 * **[`offline_voice_tree.py`](offline_voice_tree.py)**: A modern, **offline alternative** that runs entirely on the Raspberry Pi without any internet connectivity or AWS services. Uses [Vosk](https://alphacephei.com/vosk/models) for offline speech recognition and either [piper](https://github.com/OHF-Voice/piper1-gpl) or `pyttsx3` for local text-to-speech, so your festive light show works without requiring a network connection or incurring cloud charges unless you want to use the new `joke` or `flatter` commands. Perfect for standalone installations or when you want to avoid cloud dependencies.
 
-* **[`vision_voice_tree.py`](vision_voice_tree.py)**: The offline tree rebuilt for a **Raspberry Pi 5 with the AI HAT+ 2 (Hailo-10H) and a camera**. It uses [Moonshine](https://github.com/moonshine-ai/moonshine) for speech-to-text and text-to-speech. The Hailo runs the LLM for `joke` and `flatter`. The camera's person detection and face recognition run on the CPU: **when someone walks up, the tree switches to disco mode and says hello**. Voice commands work as in `offline_voice_tree.py`, and every event is logged to the terminal. See [vision_voice_tree.py](#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
+* **[`vision_voice_tree.py`](vision_voice_tree.py)**: The offline tree rebuilt for a **Raspberry Pi 5 with the AI HAT+ 2 (Hailo-10H) and a camera**. It uses [Moonshine](https://github.com/moonshine-ai/moonshine) for speech-to-text and text-to-speech. The camera's person detection and face recognition run on the CPU: **when someone walks up, the tree switches to disco mode and says hello**, and it asks new people their name. **People it recognises can talk to it naturally**, without "christmas tree": "change colour to red", "tell me a joke", "why is the sky blue?". The Hailo runs the LLM that answers questions and sorts out vaguer requests. The tree updates itself when its code changes, and every event is logged to the terminal. See [vision_voice_tree.py](#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
 
 `my-tree.py`               |  `my-voice-tree.py`
 :-------------------------:|:-------------------------:
@@ -741,34 +741,43 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 [`vision_voice_tree.py`](vision_voice_tree.py) combines [`moonshine_chat.py`](moonshine_chat.py), [`hailo_chat.py`](hailo_chat.py) and the camera into one tree. It builds on `offline_voice_tree.py` and reuses its LED animations, so the light modes look the same.
 
 ### Key Features
-- **Speech on the CPU with Moonshine.** Speech-to-text uses `small-streaming`, and text-to-speech uses the Piper voice `piper_en_US-lessac-medium`. Vosk, pyttsx3 and a separate Piper install aren't needed.
-- **Voice commands work as before.** Say "christmas tree <command>". Because Moonshine transcribes free speech, `generate` now speaks whatever follows it: "christmas tree generate merry christmas everyone".
+- **It only takes requests from people it knows.** When the camera recognises a face that has a name, the tree starts *listening to* that person, and stops when they leave (5 s with nobody in view). Anyone else is ignored. If a stranger says "christmas tree ...", the tree politely asks them to come and say hello to the camera. "stop" works for everyone. `--no-gate` switches this off: then anyone can give commands, but only after "christmas tree", as in `offline_voice_tree.py`. Without the camera the tree works that way automatically.
+- **Talk to it naturally.** A recognised person doesn't need to say "christmas tree". "change colour to red", "make it go disco", "lights off", "show me the Union Jack" and "tell me a joke" all work. [`tree_intents.py`](tree_intents.py) finds the command in what was said. Everyday chat is ignored: a colour word only counts with a sign that it's a request ("make it red", "red please"), so "I like your red jumper" does nothing. Requests the rules can't place ("make it look like a fire engine") go to the LLM, which picks a command or says it isn't one. The original "christmas tree <command>" phrases still work, and `generate` speaks whatever follows it: "christmas tree generate merry christmas everyone".
+- **It asks new people their name.** A new face is greeted with "Hello! I don't think we've met. Merry Christmas! May I ask what your name is?". For 8 s after asking, the tree takes the next thing it hears as the answer, without the wake word: "Sarah", "I'm Sarah" or "my name is Mary Jane and ...". If it doesn't catch a name it asks once more. The name is saved against that face, the tree replies "Lovely to meet you, Sarah!", and Sarah can give commands straight away and on every later visit. Faces it remembers but has no name for are asked again on their next visit.
+- **Ask it questions.** "why is the sky blue?" and "christmas tree, you look lovely today" go to `qwen2:1.5b` on the Hailo, which answers in a sentence or three and addresses you by name. For 12 s after an answer, anything you say counts as a follow-up, even when it isn't phrased as a question ("tell me more", "the headlines"), and the LLM sees your last three exchanges. If a reply takes longer than 1.2 s, the tree says "Hmm, let me think." while it works. Quick replies get no filler.
+- **Honest about what it can't know.** The LLM runs offline, so it can't know the news or the weather, and a small model will happily make them up. Those questions get a friendly "I don't have an internet connection" instead. The time, the date and "how many sleeps until Christmas?" are answered from the Pi's clock, instantly.
 - **Jokes from a joke bank.** `joke` tells one of 38 proven Christmas puns, instantly, and tells every one before any repeats. `qwen2:1.5b` turned out to be poor at jokes: it gets the question-and-punchline shape right, but the wordplay is missing ("What do you call a mistletoe that has been kissed? A kissy!"). Better prompting fixed the shape but not the humour. `--jokes llm` still asks the LLM, showing it 6 bank jokes as examples each time and telling a bank joke if the reply isn't a usable joke. `--jokes mix` asks the LLM about a quarter of the time.
-- **LLM on the Hailo-10H.** `flatter` uses `qwen2:1.5b` through `hailo-ollama`, which the script starts if it isn't already running. The tree loads the model at startup and keeps it loaded, so replies take 2–3 s. If the LLM can't be reached, the tree says a built-in line instead.
-- **Voice can interrupt the tree.** "christmas tree stop" (or "be quiet", "shush", "enough") stops the song or speech. During the song or `speak`, any other command also stops the audio and then runs, so "christmas tree red" stops the song and turns the tree red. While the tree is speaking (`generate`, `joke`, `flatter`), only "stop" works, because its own words may contain "Christmas tree". The mic stays on throughout, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out of it.
+- **LLM on the Hailo-10H.** Questions, `flatter` and vague requests use `qwen2:1.5b` through `hailo-ollama`, which the script starts if it isn't already running. The tree loads the model at startup and keeps it loaded, so replies take 1–5 s depending on length. If the LLM can't be reached, the tree says a built-in line instead.
+- **Speech on the CPU with Moonshine.** Speech-to-text uses `small-streaming`, and text-to-speech uses the Piper voice `piper_en_US-lessac-medium`. Vosk, pyttsx3 and a separate Piper install aren't needed.
+- **Voice can interrupt the tree.** "stop" (or "be quiet", "shush", "enough") stops the song, speech or a slow answer. During the song or `speak`, a command after "christmas tree" also stops the audio and then runs, so "christmas tree red" stops the song and turns the tree red. Without the wake word only "stop" works during music, so song lyrics such as "I'm dreaming of a white Christmas" can't change the lights. While the tree is speaking, only "stop" works. The mic stays on throughout, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out of it.
 - **Camera-triggered disco.** NanoDet-Plus, a small person detector from OpenCV's model collection, runs on the CPU twice a second, about 150 ms of CPU per check. When a person comes into view the tree switches to disco. It spots people from any side, including from behind, which face detection can't. A voice command given while someone is still in view isn't overridden, and a new arrival triggers disco again.
-- **Face recognition and greetings.** Twice a second while someone is in view (every 2 s otherwise, and at once when someone arrives), the CPU looks for faces with OpenCV's YuNet and identifies them with SFace. The Hailo face models that are installed only run on the older Hailo-8L. When someone turns up after more than 60 s away, the tree says hello:
-  - **A new face** is saved as "visitor N" and greeted with "Hello! I don't think we've met...".
-  - **A face it knows** gets a welcome back, by name if it has one: "Hello again, Mal!".
-  - **"christmas tree my name is Mal"** names the face it saw most recently.
-  - **"christmas tree forget me"** deletes that face.
+- **Face recognition and greetings.** Twice a second while someone is in view (every 2 s otherwise, and at once when someone arrives), the CPU looks for faces with OpenCV's YuNet and identifies them with SFace. The Hailo face models that are installed only run on the older Hailo-8L. When someone turns up after more than 60 s away, the tree says hello: "Hello again, Mal!", or asks their name if it doesn't know it.
+  - **"my name is Mal"** renames the person the tree is listening to, for example to fix a misheard name. Outside a session it can only name a face seen in the last 30 s that has no name yet, so nobody can rename someone else.
+  - **"forget me"** deletes the face of the person the tree is listening to.
 
-  Recognition is deliberately cautious, so one person isn't saved twice and nobody is greeted by the wrong name. A close call between two known faces gets a plain "Hello there!". A face that's neither clearly known nor clearly new waits for a clearer view. Faces too small to recognise reliably (far away, or in photos) are ignored. Each name is logged with exactly what was heard, so a misheard name is easy to spot. The thresholds are in [3b. Faces](#3b-faces).
+  Recognition is deliberately cautious, so one person isn't saved twice and nobody is greeted by the wrong name. A close call between two known faces gets a plain "Hello there!". A face that's neither clearly known nor clearly new waits for a clearer view. Faces too small to recognise reliably (far away, or in photos) are ignored. Each name is logged with exactly what was heard, so a misheard name is easy to spot. The thresholds are in [3b. Faces and names](#3b-faces-and-names). Face recognition decides who the tree listens to; it isn't security. A photo or a lookalike could get in.
 
   Faces are kept in `faces.json` as SFace fingerprints (128 numbers each), not photos. The file is in `.gitignore`. Delete it to forget everyone. The person and face models (about 43 MB) download to `vision_models/` the first time the tree runs.
 - **The desktop volume control works.** The tree plays speech and music through PipeWire, the Pi's audio system, so the desktop volume slider sets the overall level. `--volume` (music) and `--voice-volume` (speech) set levels relative to it. The microphone is still read straight from the ReSpeaker, which keeps its echo cancellation. Without PipeWire (for example when started as root at boot), the tree plays straight to the ReSpeaker instead. See [the volume slider stuck at 100%](#the-desktop-volume-slider-is-stuck-at-100) if the slider doesn't move.
-- **It ignores its own voice.** Anything heard within 1.5 s of the tree finishing speaking is ignored. Its greeting says "Christmas tree, my name is…", and it mustn't name itself.
-- **Light on the CPU.** About 20% of the Pi when nobody is talking, measured with the camera on. The vision models run single-threaded at modest rates. LED updates are buffered and sent at most 20 times a second, only when something changed. See [CPU use](#cpu-use).
+- **It ignores its own voice.** A line heard within 1.5 s of the tree finishing speaking is ignored if most of its words match what the tree just said. That stops the tree's "What's your name?" being taken as someone's answer, while a quick reply from you still gets through.
+- **It updates itself.** A watcher checks the source files every 2 s. A change to `tree_intents.py` (the rules for commands, names and local answers) is reloaded in place, with no interruption. A change to any other script makes the tree shut down cleanly and restart itself with the same arguments, which takes about a minute while Moonshine and the camera reload. `hailo-ollama` keeps running, so the LLM stays loaded. A file that doesn't compile is ignored until it's fixed. `--no-hot-update` turns this off.
+- **Clean audio capture.** The LEDs are driven by [`led_server.py`](led_server.py), a separate process. Sending LED frames from inside the tree held Python's global lock most of the time, so the microphone's audio arrived late and was dropped ("input overflow"), which garbled speech recognition. See [CPU use](#cpu-use).
 - **Everything is logged.** Each line has a timestamp and a tag:
   ```
   22:04:03 [camera] a person appeared (confidence 0.80)
   22:04:03 [mode  ] red -> disco (camera: person appeared)
   22:04:04 [face  ] recognised Mal (similarity 0.82, visit 3)
+  22:04:04 [session] listening to Mal (no need to say 'christmas tree')
   22:04:04 [audio ] saying: Hello again, Mal!
-  22:05:02 [voice ] heard "Christmas tree joke.", command: joke
+  22:04:12 [voice ] heard "Change colour to red, please.", command: red (from Mal)
+  22:04:12 [mode  ] disco -> red (voice: red)
+  22:04:20 [voice ] heard "Why is the sky blue?", command: ask "why is the sky blue" (from Mal)
+  22:04:21 [audio ] saying: Hmm, let me think.
+  22:04:24 [llm   ] reply in 3.1s: Sunlight is scattered by the air, and blue light scatters the most!
+  22:05:02 [voice ] heard "Tell me a joke.", command: joke (from Mal)
   22:05:02 [joke  ] from the joke bank (38 jokes)
-  22:05:02 [audio ] saying: What do snowmen call their children? Chill-dren!
-  22:05:20 [llm   ] reply in 2.4s: You're so stylish, the tinsel has started copying your outfit!
+  22:05:40 [camera] nobody in view for 5s, person left
+  22:05:40 [session] stopped listening to Mal (they left)
   ```
 
 ### Installation
@@ -862,6 +871,8 @@ python vision_voice_tree.py --voice kokoro_am_santa  # a different Moonshine voi
 | `--no-faces` | off | Turn off face recognition and greetings |
 | `--face-memory` | `faces.json` | Where remembered faces are kept |
 | `--greet-after` | `60` | Seconds out of view before a face is greeted again |
+| `--no-gate` | off | Take commands from anyone after "christmas tree", not only from recognised people |
+| `--no-hot-update` | off | Don't reload or restart when the source files change |
 | `-v`, `--verbose` | off | Log the person count every second, and every face check: the face matched, its similarity, the next-best match and the face's width |
 
 ### Why the camera moved off the Hailo
@@ -875,14 +886,15 @@ Now the tree never opens the Hailo itself. It loads the LLM at startup (`[llm] l
 
 ### CPU use
 
-With the camera on and nobody talking, the tree uses about 20% of the Pi (all 4 cores together). Two fixes brought it down from about 46%:
+With the camera on and nobody talking, the tree uses about 20% of the Pi (all 4 cores together). Three fixes brought it down from about 46% and keep the microphone working:
 
 - **The vision models run single-threaded.** OpenCV's default thread pool spread each check over all 4 cores, and the threads spent much of that time waiting on each other: about 210 ms of CPU per check, against about 150 ms single-threaded. Checks also run less often: people twice a second, and faces twice a second only while someone is in view.
 - **LED updates are buffered.** `tree.py` sends the whole 25-LED frame every time one LED changes, and the LED pins (GPIO12/25) aren't the Pi's hardware SPI pins, so every bit is sent from Python. The animation sets each LED separately, 20 times a second, which came to about 520 full transfers a second, even for a solid colour. The tree now collects changes and sends at most one frame per animation step, and only when it changed: about 20 a second for disco, and none for a solid colour.
+- **The LEDs have their own process.** Even buffered, sending frames from Python kept the tree's global interpreter lock (GIL) busy: `py-spy` showed the LED thread holding it 93% of the time. Only one thread can run Python at once, so the microphone's audio callback waited, PortAudio's buffer filled, and audio was dropped with "input overflow". [`led_server.py`](led_server.py) now owns the GPIO pins and receives each frame as 75 bytes over a pipe. It costs about the same CPU (around 20% of one core in disco) but has its own GIL, and it uses gpiozero's native `lgpio` pin backend, which is cheaper per write than the RPi.GPIO layer `tree.py` selects. If the tree dies, the pipe closes and the LEDs turn off. Afterwards, the tree held the GIL in 14 samples over 20 s instead of 259, and the overflows stopped.
 
 Moonshine speech-to-text still uses up to about 3 cores while someone is speaking.
 
-To see what the camera costs on your Pi, compare `top` with `python vision_voice_tree.py` and with `--no-camera`.
+Each part of the tree has a named thread, so `top -H -p <pid>` shows where the CPU goes: `camera` (about 27% of a core), `voice`, `audio`, `leds` and `hot-update`. `led_server.py` shows up as its own process. To see what the camera costs on your Pi, compare `top` with `python vision_voice_tree.py` and with `--no-camera`.
 
 ### Testing
 
@@ -924,42 +936,51 @@ The camera may see you at the keyboard straight away. Because the tree already s
 
 If it misses people or triggers on nothing, adjust the threshold with `--confidence 0.4` or `--confidence 0.7`.
 
-#### 3b. Faces
+#### 3b. Faces and names
 
-1. Face the camera from about 1–2 m away. Within a second or two the log shows `new face, remembered as visitor 1` and `greeting visitor 1`, and the tree says hello.
-2. Say **"christmas tree my name is <your name>"**. The log shows `visitor 1 is now called <name>`, and the tree says "Nice to meet you".
-3. Stay out of view for more than 60 s (or start with `--greet-after 10`), then come back. The tree says "Hello again, <name>!".
-4. With `-v`, every check logs the face it matched, its similarity, the next-best match and the face's width. The same person usually scores 0.6–0.95. The rules:
+1. Face the camera from about 1–2 m away. Within a second or two the log shows `new face, remembered as visitor 1` and `asking visitor 1's name`, and the tree says "Hello! I don't think we've met... May I ask what your name is?".
+2. Answer with just your name, or "I'm <name>". The log shows `visitor 1 is now called <name>` and `[session] listening to <name>`, and the tree says "Lovely to meet you".
+3. Mumble something that isn't a name ("what?"). The tree asks once more ("Sorry, I didn't catch that. What's your name?"), then gives up until your next visit.
+4. Stay out of view for more than 60 s (or start with `--greet-after 10`), then come back. The tree says "Hello again, <name>!" and starts listening to you.
+5. With `-v`, every check logs the face it matched, its similarity, the next-best match and the face's width. The same person usually scores 0.6–0.95. The rules:
    - **0.45 or more:** recognised. A new view is added to the face only at 0.5 or more.
-   - **Within 0.08 of the next-best face:** a close call, so the tree says a plain "Hello there!" with no name.
+   - **Within 0.08 of the next-best face:** a close call, so the tree says a plain "Hello there!" with no name, and doesn't start listening.
    - **Between 0.30 and 0.45:** probably someone known at a bad angle. The tree waits for a clearer view instead of saving a duplicate.
    - **Below 0.30:** a stranger. Saved as new after two sightings in a row.
    - **Faces narrower than 70 pixels:** ignored. That covers people far away and faces in photos.
 
-   Each naming is logged with what was heard (`visitor 1 is now called Mal (heard: "mal")`), so a misheard name is easy to spot and fix.
-5. Say **"christmas tree forget me"** while in view. Your entry is removed from `faces.json`.
+   Each naming is logged with what was heard (`visitor 1 is now called Mal (heard: "mal")`), so a misheard name is easy to spot. Fix it by saying "my name is <right name>" while the tree is listening to you.
+6. Say **"forget me"** while the tree is listening to you. Your entry is removed from `faces.json` and it stops listening to you.
 
-#### 4. Voice commands
+#### 4. Talking to the tree
 
-Each command should log `[voice] heard "..." command: ...`:
+Stand where the camera can see you, so the log shows `[session] listening to <name>`. Each request logs `[voice] heard "..." command: ... (from <name>)`:
 
 | Say | Expected |
 |---|---|
-| "christmas tree green", "... blue", "... black" | Solid colour (black turns the LEDs off) |
-| "christmas tree phase", "... disco", "... GB" | Hue cycling, disco, Union Jack |
-| "christmas tree speak" | Plays `speech.mp3` (about 3 s) with the LEDs off |
+| "change colour to red", "make it blue", "can you go green?", "red please" | Solid colour |
+| "lights off" | LEDs off (black) |
+| "make it go disco", "rainbow please", "show me the Union Jack" | Disco, hue cycling, Union Jack |
+| "make it look like a fire engine" | `[llm] understood "..." as red`, then red |
+| "I like your green jumper", "I'm going to put the kettle on" | `(not a request, ignored)` |
+| "tell me a joke" | The LEDs sparkle, the log shows `[joke] from the joke bank`, and the tree tells a joke straight away |
+| "say something nice about me" | Flattery from the LLM. If it takes over 1.2 s, "Hmm, let me think." first. |
+| "why is the sky blue?" | `command: ask`, a "let me think" if it's slow, then a short answer that may use your name |
+| "tell me more", within 12 s of an answer | `(follow-up)` in the log, and an answer that builds on the last one |
+| "what's the latest news?" or "what's the weather like?" | `answered without the LLM`: the tree says it has no internet connection |
+| "what time is it?", "what day is it?", "how many sleeps until Christmas?" | Answered instantly from the clock |
 | "christmas tree sing" (or "sing a song") | Plays the song (3 min 51 s) through VLC while the LEDs sparkle |
+| "christmas tree speak" | Plays `speech.mp3` (about 3 s) with the LEDs off |
 | "christmas tree generate happy holidays everyone" | Speaks those words. With nothing after "generate", it says the default message. |
-| "christmas tree joke" (or "tell me a joke") | The LEDs sparkle, the log shows `[joke] from the joke bank`, and the tree tells a joke straight away |
-| "christmas tree flatter" | The LEDs sparkle, the log shows `[llm] reply in ~2s: ...`, then the tree speaks. Right after startup, wait for `[llm] ... ready on the Hailo` first. |
-| "christmas tree" ... pause ... "red" | Logs `waiting for a command...`, then acts on "red" |
-| "christmas tree stop" (or "be quiet", "shush", "enough") during the song or speech | Logs `stopping sing (voice: stop)` and the tree returns to its previous mode |
+| "stop" (or "be quiet", "shush", "enough") during the song, speech or a slow answer | Logs `stopping ... (voice: stop)` and the tree returns to its previous mode |
 | "christmas tree red" during the song | The song stops and the tree turns red |
-| "christmas tree blue" while the tree is speaking | Ignored: the log says to use "christmas tree stop" first |
+| "make it blue" while the tree is speaking | Ignored: the log says to say "stop" first |
+
+Then step out of view. After 5 s the log shows `[session] stopped listening to <name> (they left)`, and "make it blue" is logged as `(nobody I know is in view, ignored)`. "christmas tree red" from out of view gets the polite "Sorry, I only take requests from friends I can see" (at most every 30 s).
 
 **Two things to check while audio is playing:**
 
-- **The song doesn't trigger commands.** Lyrics such as "Christmas every day" are logged as `(no "christmas tree", while sing plays, ignored)`. With loud music the mic may struggle to hear you. If "stop" isn't recognised, speak closer to the ReSpeaker or lower the music with `--volume 50`.
+- **The song doesn't trigger commands.** Lyrics are logged as `while sing plays (say "christmas tree ..." to give a command, or "stop")`. With loud music the mic may struggle to hear you. If "stop" isn't recognised, speak closer to the ReSpeaker or lower the music with `--volume 50`.
 - **A camera trigger during audio waits.** Walk into view during the song. The log shows `-> disco after audio finishes`, and the tree switches to disco when the song ends.
 
 #### 5. When something fails
@@ -970,9 +991,18 @@ Each command should log `[voice] heard "..." command: ...`:
 | No camera | `python vision_voice_tree.py --no-camera` | Voice and jokes work, with no camera, disco trigger or greetings |
 | Volume | `python vision_voice_tree.py --volume 40 --voice-volume 50` | The startup summary shows `Volume : music 40%, voice 50%`, and the song and voice are quieter. |
 | Desktop volume | Move the desktop volume slider while the tree speaks or sings | The level follows the slider. The startup summary shows `Audio output : PipeWire -> ReSpeaker (desktop volume applies)`. The ReSpeaker has no hardware volume control, so `alsamixer` doesn't change anything. |
-| Clean exit | CTRL-C | `[main] stopping...`, the LEDs turn off and the prompt comes back |
+| Anyone can command | `python vision_voice_tree.py --no-gate` | The summary shows `Listening to : anyone, after 'christmas tree'`. "christmas tree red" works from anyone, plain "make it red" is ignored. |
+| Clean exit | CTRL-C | `[main] stopping...`, the LEDs turn off, `led_server.py` exits and the prompt comes back |
 
-If something misbehaves, the log tag shows where to look: `[voice]` (Moonshine), `[camera]` (person detection), `[face]` (faces and greetings), `[llm]` (`hailo-ollama`), `[audio]` (TTS and VLC) or `[mode]` (LED mode changes).
+#### 6. Hot update
+
+With the tree running:
+
+1. Save `tree_intents.py`, even without changes. The log shows `[update] reloaded tree_intents.py` and the tree carries on.
+2. Add a syntax error to `tree_intents.py` and save. The log shows `tree_intents.py changed but doesn't compile, ignoring it: ...`, and the tree keeps the old rules. Undo the change and save again.
+3. Save `vision_voice_tree.py`. The log shows `vision_voice_tree.py changed: restarting the tree`, the shutdown messages, then the startup summary again. The process ID stays the same, because the script replaces itself in place. `hailo-ollama` is not restarted.
+
+If something misbehaves, the log tag shows where to look: `[voice]` (Moonshine), `[session]` (who the tree is listening to), `[camera]` (person detection), `[face]` (faces, names and greetings), `[llm]` (`hailo-ollama`), `[audio]` (TTS and VLC), `[update]` (hot update), `[leds]` (the LED process) or `[mode]` (LED mode changes).
 
 ---
 
@@ -1069,7 +1099,15 @@ Check `hailortcli fw-control identify` and `dmesg | grep -i hailo`. If `dmesg` s
 
 #### The tree greets someone by the wrong name
 
-Each naming is logged as `visitor N is now called <name> (heard: "...")`, so search the log for the name to see where it came from. To fix it, stand in view and say "christmas tree my name is <right name>", or "christmas tree forget me". To start again, stop the tree and delete `faces.json`.
+Each naming is logged as `visitor N is now called <name> (heard: "...")`, so search the log for the name to see where it came from. To fix it, stand in view until the log shows `listening to <name>`, then say "my name is <right name>", or "forget me". To start again, stop the tree and delete `faces.json`.
+
+#### "MicTranscriber: input overflow" and garbled recognition
+
+PortAudio prints this when the microphone's buffer fills before Python reads it, so audio is lost. The usual cause is another thread holding Python's global lock. LED output used to do this (see [CPU use](#cpu-use)) and now runs in `led_server.py`. If the overflows come back after a change, find the busy thread with `top -H -p <pid>` (the threads are named), or with `py-spy record -p <pid> --threads --gil -d 20 -f raw -o gil.txt` (`pip install py-spy`), which shows which thread holds the lock.
+
+#### The tree doesn't respond to me
+
+Check the log for `[session] listening to <name>`. Without it, the tree doesn't know who you are: face the camera from 1–2 m in good light. `(nobody I know is in view, ignored)` means your face wasn't recognised recently, and `(not a request, ignored)` means the words didn't look like a request. Rephrase it ("make it red") or put "christmas tree" first.
 
 ---
 
@@ -1082,12 +1120,13 @@ Each naming is logged as `visitor N is now called <name> (heard: "...")`, so sea
 | Speech Recognition | AWS Transcribe | Vosk (local, fixed grammar) | Moonshine (local, free speech) |
 | Audio Playback | MP3 files | MP3 + pyttsx3/Piper TTS | MP3 + Moonshine TTS (Piper/Kokoro voices) |
 | TTS Quality | N/A | pyttsx3 (basic) or Piper (high-quality neural) | Piper or Kokoro (neural) |
-| AI-Generated Content | ❌ No | ✅ Yes (joke/flatter via GreenPT [cloud] or Ollama [local]) | ✅ Yes (joke/flatter on the Hailo-10H) |
+| AI-Generated Content | ❌ No | ✅ Yes (joke/flatter via GreenPT [cloud] or Ollama [local]) | ✅ Yes (questions, flattery and request understanding on the Hailo-10H) |
+| Who can give commands | Anyone | Anyone (after "christmas tree") | People it recognises (plain speech); anyone with `--no-gate` |
 | LLM Options | N/A | GreenPT (cloud) or Ollama (fully local) | `hailo-ollama` models (e.g. `qwen2:1.5b`) |
-| Camera | ❌ No | ❌ No | ✅ Person detection triggers disco; faces are greeted |
+| Camera | ❌ No | ❌ No | ✅ Person detection triggers disco; faces are greeted, named and remembered |
 | Setup Complexity | Higher (AWS config) | Lower (model download) | Highest (HAT, camera, Hailo and Moonshine models) |
 | Cost | Pay-per-use AWS | Free (optional GreenPT API) or Free (Ollama local) | Free |
-| Latency | Network dependent | Local (faster) | Local; jokes are instant (joke bank), flattery takes 2–3 s |
+| Latency | Network dependent | Local (faster) | Local; commands and jokes are instant, LLM answers take 1–5 s |
 | Privacy | Audio sent to AWS | Fully local (Vosk + Ollama) or Hybrid (GreenPT) | Fully local |
 | Best For | Cloud-enabled setups | Standalone/offline use with privacy options | An interactive tree that reacts to people |
 
