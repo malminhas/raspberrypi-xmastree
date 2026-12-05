@@ -216,10 +216,17 @@ class State:
         self.audio_active = False
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._flash_until = 0.0
 
     @property
     def mode(self) -> str:
+        if time.monotonic() < self._flash_until:
+            return "white"                      # flash() in progress
         return self._mode
+
+    def flash(self, seconds: float = 0.6) -> None:
+        """Light the whole tree white for a moment ("I see you"), then carry on."""
+        self._flash_until = time.monotonic() + seconds
 
     def set_mode(self, mode: str, reason: str, now: bool = False) -> None:
         """During audio the change waits until it finishes, unless `now`
@@ -276,13 +283,16 @@ class Session:
         self._face: Optional[dict] = None
         self._seen_at = 0.0
 
-    def recognised(self, face: dict, now: float) -> None:
+    def recognised(self, face: dict, now: float) -> bool:
+        """True if this starts listening to the face (it wasn't already)."""
         if not face.get("name"):
-            return
+            return False
         with self._lock:
-            if self._face is None or self._face["id"] != face["id"]:
+            opened = self._face is None or self._face["id"] != face["id"]
+            if opened:
                 log("session", f"listening to {face['name']} (no need to say 'christmas tree')")
             self._face, self._seen_at = face, now
+            return opened
 
     def close(self, reason: str) -> None:
         with self._lock:
@@ -463,8 +473,9 @@ VISION_MODEL_URLS = {
 # SFace cosine similarity cut-offs. OpenCV recommends 0.363 for "same person",
 # but at that level one person was saved twice and the duplicate collected
 # fingerprints from wrong matches, so the tree is stricter:
-FACE_MATCH = 0.45      # at or above: recognised as that face
-FACE_LEARN = 0.50      # at or above: confident enough to add a new view of the face
+FACE_MATCH = 0.38      # at or above: recognised as that face (SFace's own threshold is 0.363)
+FACE_LEARN = 0.45      # at or above: confident enough to add a new view of the face
+FACE_REFRESH_S = 600   # when a face's views are full, replace one at most this often
 FACE_STRANGER = 0.30   # below: nobody it knows, may be saved as a new face
 FACE_MARGIN = 0.08     # best match must beat the next-best face by this much
 
@@ -555,10 +566,19 @@ class FaceMemory:
                 face["last_visit"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 changed = True
             # Only learn new views from confident matches (but not near-copies
-            # of a view it already has), so a wrong match can't build up.
-            if FACE_LEARN <= similarity < 0.8 and len(face["embeddings"]) < self.max_embeddings:
-                face["embeddings"].append(list(map(float, feature.ravel())))
-                changed = True
+            # of a view it already has), so a wrong match can't build up. When
+            # full, replace the oldest learned view (never the first, from when
+            # the face was met), now and then, so it keeps up with the lighting.
+            if FACE_LEARN <= similarity < 0.8:
+                views = face["embeddings"]
+                if len(views) < self.max_embeddings:
+                    views.append(list(map(float, feature.ravel())))
+                    changed = True
+                elif time.time() - face.get("refreshed", 0) > FACE_REFRESH_S:
+                    del views[1]
+                    views.append(list(map(float, feature.ravel())))
+                    face["refreshed"] = time.time()
+                    changed = True
             if changed:
                 self._save()
 
@@ -606,6 +626,9 @@ class FaceGreeter:
     UNNAMED_GREETING = ("Hello again! I remember your face, but I don't think you told me "
                         "your name. What should I call you?")
     UNSURE_GREETING = "Hello there! Merry Christmas!"
+    # Back within greet_after: the session reopens, so say something short.
+    RETURN_GREETINGS = ["Hi again, {name}.", "Hello again, {name}.", "I'm listening, {name}."]
+    RETURN_GREET_GAP_S = 15.0   # at most one short hello this often
 
     def __init__(self, memory: FaceMemory, audio: "AudioController", greet_after: float,
                  session: Optional[Session] = None, names: Optional[NameQuestion] = None,
@@ -618,6 +641,7 @@ class FaceGreeter:
         self.names = names
         self.greet_after = greet_after
         self.min_face_px = min_face_px
+        self._return_greeted = -1e9
         self.verbose = verbose
         self.size = (640, 360)
         self.detector = cv2.FaceDetectorYN.create(
@@ -659,8 +683,13 @@ class FaceGreeter:
             new_visit = last is None or now - last > self.greet_after
             self._last_seen[face["id"]] = now
             self.memory.seen(face, feature, sim, new_visit)
-            if self.session is not None:
-                self.session.recognised(face, now)
+            opened = self.session.recognised(face, now) if self.session is not None else False
+            if opened or new_visit:
+                self.audio.state.flash()             # "I see you", even mid-song
+            if opened and not new_visit and face.get("name") \
+                    and now - self._return_greeted > self.RETURN_GREET_GAP_S:
+                self._return_greeted = now
+                self._greet(face, random.choice(self.RETURN_GREETINGS).format(name=face["name"]))
             if new_visit:
                 name = face.get("name")
                 log("face", f"recognised {self.memory.label(face)} (similarity {sim:.2f}, "
