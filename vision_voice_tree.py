@@ -12,16 +12,37 @@ on-device AI stack:
   "flatter" (qwen2 via hailo-ollama, see hailo_chat.py).
 * **Camera trigger:** NanoDet-Plus person detection on the CPU. When a person
   comes into view, the tree switches to disco mode.
+* **Questions:** answered by the LLM, with the last few exchanges as
+  context. News, weather, time, date and "how many sleeps until Christmas"
+  are answered without it, since it has no internet and would make them up.
 * **Faces:** OpenCV YuNet + SFace on the CPU recognise faces. The tree
-  says hello whenever someone turns up, remembers new faces in faces.json
-  (fingerprints, not photos), and learns names from "christmas tree my
-  name is <name>". "christmas tree forget me" removes a face.
+  says hello whenever someone turns up and remembers faces in faces.json
+  (fingerprints, not photos). When it meets someone new it asks their name
+  and listens for the answer ("Sarah", "I'm Sarah"...). "forget me" removes
+  a face.
 
-Voice commands work as in offline_voice_tree.py: "christmas tree <command>",
-where <command> is a colour (red, green, blue, yellow, orange, purple, white,
+Who the tree listens to
+-----------------------
+The tree only takes requests from people it knows. A *session* opens when
+the camera recognises a face that has a name, and closes when that person
+leaves. During a session you can talk naturally, without "christmas tree":
+"change colour to red", "can you go disco?", "tell me a joke", "why is
+the sky blue?". tree_intents.py turns what was heard into a command, and the
+Hailo LLM sorts out vaguer requests ("make it look like a fire engine") and
+answers questions. "stop" always works. With --no-gate (or without the
+camera) anyone can give commands, but only after "christmas tree".
+
+The original commands still work: "christmas tree <command>", where
+<command> is a colour (red, green, blue, yellow, orange, purple, white,
 pink, brown, black), disco, phase, gb, speak, sing, generate, joke or flatter.
-Moonshine transcribes free speech, so "christmas tree generate <any words>"
-now speaks those words (falling back to the default message).
+
+Hot update
+----------
+A watcher thread checks the source files every 2 seconds. If only
+tree_intents.py changes, it is reloaded in place. If another source file
+changes, the tree shuts down cleanly and restarts itself with the same
+arguments, keeping hailo-ollama (and the loaded LLM) running. Files that
+don't compile are ignored until they're fixed. --no-hot-update turns this off.
 
 Why the camera doesn't use the Hailo
 ------------------------------------
@@ -47,8 +68,10 @@ Stop with CTRL-C.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
+import sys
 import queue
 import random
 import re
@@ -58,7 +81,12 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+
+# Text understanding lives in its own module so the hot-update watcher can
+# reload it without restarting the tree. Always use it as `intents.<name>`
+# so a reload takes effect.
+import tree_intents as intents
 
 # Reuse the LED animation thread and command vocabulary from the Vosk version
 # so both trees behave identically.
@@ -70,7 +98,6 @@ from offline_voice_tree import (
     SUPPORTED_COLOURS,
     XmasTreeController,
 )
-from tree import RGBXmasTree
 from hailo_chat import DEFAULT_HOST, HailoClient, HailoError, build_messages
 from moonshine_chat import (
     DEFAULT_MODEL as DEFAULT_STT_MODEL,
@@ -84,6 +111,8 @@ from moonshine_chat import (
 )
 
 DEFAULT_LLM = "qwen2:1.5b"
+
+HERE = Path(__file__).resolve().parent
 
 HARDCODED_JOKE = os.environ.get("JOKE_TEXT")  # same override as offline_voice_tree.py
 
@@ -152,6 +181,18 @@ def log(tag: str, message: str) -> None:
         print(f"{time.strftime('%H:%M:%S')} [{tag:<6}] {message}", flush=True)
 
 
+def name_native_threads() -> None:
+    """Give each Python thread's OS thread its Python name, so `top -H -p <pid>`
+    shows which part of the tree uses the CPU (camera, leds, voice...)."""
+    for t in threading.enumerate():
+        if t.native_id is None:
+            continue
+        try:
+            Path(f"/proc/self/task/{t.native_id}/comm").write_text(t.name[:15])
+        except OSError:
+            pass
+
+
 # -----------------------------------------------------------------------------
 # Shared state
 # -----------------------------------------------------------------------------
@@ -206,6 +247,100 @@ class State:
             self._mode = self.last_mode
 
 
+class Session:
+    """
+    Who the tree is listening to: a named face recognised by the camera.
+
+    FaceGreeter calls recognised() on every sighting of a named face, so the
+    session stays open while that person faces the camera. It also stays
+    open while the person detector still sees someone (the person may have
+    turned away) for up to `max_age` seconds since the face was last seen,
+    or `linger` seconds without the person detector. It closes when the
+    person detector says everyone has left.
+    """
+
+    def __init__(self, linger: float = 15.0, max_age: float = 120.0):
+        self.linger = linger
+        self.max_age = max_age
+        self.presence: Callable[[], bool] = lambda: False   # set to the person detector's
+        self._lock = threading.Lock()
+        self._face: Optional[dict] = None
+        self._seen_at = 0.0
+
+    def recognised(self, face: dict, now: float) -> None:
+        if not face.get("name"):
+            return
+        with self._lock:
+            if self._face is None or self._face["id"] != face["id"]:
+                log("session", f"listening to {face['name']} (no need to say 'christmas tree')")
+            self._face, self._seen_at = face, now
+
+    def close(self, reason: str) -> None:
+        with self._lock:
+            if self._face is not None:
+                log("session", f"stopped listening to {self._face['name']} ({reason})")
+            self._face = None
+
+    def current(self) -> Optional[dict]:
+        """The named face the tree is listening to, or None."""
+        with self._lock:
+            if self._face is None:
+                return None
+            age = time.monotonic() - self._seen_at
+            if age < self.linger or (age < self.max_age and self.presence()):
+                return self._face
+            log("session", f"stopped listening to {self._face['name']} (not seen for {age:.0f}s)")
+            self._face = None
+            return None
+
+
+class NameQuestion:
+    """
+    The "what's your name?" exchange with one particular face.
+
+    asking() reserves the question for a face (one at a time). The audio
+    thread calls listen() once the question has been spoken, which opens a
+    short window in which the next line heard is taken as the answer, with no
+    wake word needed.
+    """
+
+    WINDOW = 8.0       # seconds after the question to wait for the answer
+    RESERVE = 60.0     # how long a question queued for speaking holds the slot
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.face_id: Optional[int] = None
+        self._until = 0.0
+        self._listening = False
+        self.retried = False
+
+    def asking(self, face_id: int, now: float) -> bool:
+        """Reserve the question for this face; False if someone else is being asked."""
+        with self._lock:
+            if self.face_id not in (None, face_id) and now < self._until:
+                return False
+            self.face_id, self._until = face_id, now + self.RESERVE
+            self._listening = False
+            self.retried = False
+            return True
+
+    def listen(self, now: float) -> None:
+        with self._lock:
+            if self.face_id is not None:
+                self._listening, self._until = True, now + self.WINDOW
+
+    def awaiting(self, now: float) -> Optional[int]:
+        """The face whose answer is expected now, or None."""
+        with self._lock:
+            if self.face_id is not None and self._listening and now < self._until:
+                return self.face_id
+            return None
+
+    def done(self) -> None:
+        with self._lock:
+            self.face_id, self._listening, self._until = None, False, 0.0
+
+
 # -----------------------------------------------------------------------------
 # LED output
 # -----------------------------------------------------------------------------
@@ -215,21 +350,31 @@ class BufferedTree:
     Stands in for RGBXmasTree inside XmasTreeController.
 
     tree.py sends the whole 25-LED frame every time a single LED changes, and
-    GPIO12/25 aren't hardware SPI pins, so gpiozero sends every bit from
-    Python. XmasTreeController sets each LED separately, 20 times a second:
-    about 520 full transfers a second, which used most of a CPU core even for
-    a solid colour. Here LED changes go into a buffer, and a thread sends the
-    buffer at most `fps` times a second, and only when it changed.
+    GPIO12/25 aren't hardware SPI pins, so every bit is sent from Python.
+    Two problems, two fixes:
+
+    * XmasTreeController sets each LED separately, 20 times a second: about
+      520 full transfers a second. LED changes go into a buffer instead, and
+      the buffer is sent at most `fps` times a second, only when it changed.
+    * Even then, sending held Python's global interpreter lock (GIL) about
+      90% of the time, so the microphone callback ran late and PortAudio
+      reported "input overflow". Frames now go to led_server.py, a separate
+      process with its own GIL that owns the GPIO pins.
     """
 
-    def __init__(self, tree: RGBXmasTree, fps: float = 20.0):
-        self.tree = tree
-        self._buffer = list(tree.value)
+    def __init__(self, brightness: float, pixels: int = 25, fps: float = 20.0):
+        self._buffer = [(0.0, 0.0, 0.0)] * pixels
         self._sent = None                # last frame sent to the LEDs
         self._lock = threading.Lock()
         self._closed = threading.Event()
-        self._pixels = [_BufferedPixel(self, i) for i in range(len(tree))]
+        self._pixels = [_BufferedPixel(self, i) for i in range(pixels)]
         self._period = 1.0 / fps
+        # A new session keeps CTRL-C in the terminal away from the LED
+        # process: the tree turns the LEDs off and closes the pipe itself.
+        self._proc = subprocess.Popen(
+            [sys.executable, str(HERE / "led_server.py"),
+             "--brightness", str(brightness), "--pixels", str(pixels)],
+            stdin=subprocess.PIPE, start_new_session=True)
         self._thread = threading.Thread(target=self._send_loop, daemon=True, name="leds")
         self._thread.start()
 
@@ -246,6 +391,10 @@ class BufferedTree:
         with self._lock:
             self._buffer[index] = rgb
 
+    @staticmethod
+    def _encode(frame) -> bytes:
+        return bytes(min(255, max(0, int(round(255 * v)))) for rgb in frame for v in rgb)
+
     def _send_loop(self) -> None:
         # Compare whole frames: the controller sets the star to the solid colour
         # and straight back to white every frame, which isn't a real change.
@@ -255,9 +404,11 @@ class BufferedTree:
             if frame != self._sent:
                 self._sent = frame
                 try:
-                    self.tree.value = frame
-                except Exception:
-                    return             # GPIO closed during shutdown
+                    self._proc.stdin.write(self._encode(frame))
+                    self._proc.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    log("leds", f"LED process stopped (exit code {self._proc.poll()})")
+                    return
 
     def close(self) -> None:
         if self._closed.is_set():
@@ -265,10 +416,10 @@ class BufferedTree:
         self._closed.set()
         self._thread.join(timeout=1.0)
         try:
-            self.tree.off()
-            self.tree.close()
-        except Exception:
-            pass
+            self._proc.stdin.close()          # end of input: LEDs off, process exits
+            self._proc.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            self._proc.kill()
 
 
 class _BufferedPixel:
@@ -290,7 +441,7 @@ class _BufferedPixel:
 # Face recognition and memory (OpenCV YuNet + SFace, on the CPU)
 # -----------------------------------------------------------------------------
 
-VISION_MODELS_DIR = Path(__file__).parent / "vision_models"
+VISION_MODELS_DIR = HERE / "vision_models"
 PERSON_MODEL = "object_detection_nanodet_2022nov.onnx"
 VISION_MODEL_URLS = {
     PERSON_MODEL:
@@ -408,6 +559,10 @@ class FaceMemory:
                 return None
             return next((f for f in self.faces if f["id"] == self.recent_id), None)
 
+    def get(self, face_id: int) -> Optional[dict]:
+        with self._lock:
+            return next((f for f in self.faces if f["id"] == face_id), None)
+
     def set_name(self, face: dict, name: str) -> None:
         with self._lock:
             face["name"] = name
@@ -436,19 +591,22 @@ class FaceGreeter:
     """
 
     NEW_GREETING = ("Hello! I don't think we've met. Merry Christmas! "
-                    "If you'd like me to remember you, say: Christmas tree, my name is, "
-                    "and then your name.")
+                    "May I ask what your name is?")
     KNOWN_GREETINGS = ["Hello again, {name}!", "Welcome back, {name}! Merry Christmas!",
                        "Hi {name}, lovely to see you again."]
-    UNNAMED_GREETING = "Hello again! I remember you, but I don't know your name yet."
+    UNNAMED_GREETING = ("Hello again! I remember your face, but I don't think you told me "
+                        "your name. What should I call you?")
     UNSURE_GREETING = "Hello there! Merry Christmas!"
 
     def __init__(self, memory: FaceMemory, audio: "AudioController", greet_after: float,
+                 session: Optional[Session] = None, names: Optional[NameQuestion] = None,
                  min_face_px: int = 70, verbose: bool = False):
         import cv2
         self.cv2 = cv2
         self.memory = memory
         self.audio = audio
+        self.session = session
+        self.names = names
         self.greet_after = greet_after
         self.min_face_px = min_face_px
         self.verbose = verbose
@@ -492,13 +650,16 @@ class FaceGreeter:
             new_visit = last is None or now - last > self.greet_after
             self._last_seen[face["id"]] = now
             self.memory.seen(face, feature, sim, new_visit)
+            if self.session is not None:
+                self.session.recognised(face, now)
             if new_visit:
                 name = face.get("name")
                 log("face", f"recognised {self.memory.label(face)} (similarity {sim:.2f}, "
                             f"visit {face.get('visits', 1)})")
-                text = (random.choice(self.KNOWN_GREETINGS).format(name=name) if name
-                        else self.UNNAMED_GREETING)
-                self._greet(face, text)
+                if name:
+                    self._greet(face, random.choice(self.KNOWN_GREETINGS).format(name=name))
+                else:
+                    self._ask_name(face, self.UNNAMED_GREETING, now)
 
     def _unsure(self, face: dict, sim: float, second: float, now: float) -> None:
         """Two known faces are almost equally likely: say hello without a name."""
@@ -519,7 +680,7 @@ class FaceGreeter:
             self.memory.seen(face, feature, 1.0, new_visit=True)
             log("face", f"new face, remembered as {self.memory.label(face)} "
                         f"({len(self.memory.faces)} faces in {self.memory.path.name})")
-            self._greet(face, self.NEW_GREETING)
+            self._ask_name(face, self.NEW_GREETING, now)
         else:
             self._candidate, self._candidate_at = feature, now
 
@@ -529,6 +690,21 @@ class FaceGreeter:
             return
         log("face", f"greeting {self.memory.label(face)}")
         self.audio.request("greet", text)
+
+    def _ask_name(self, face: dict, text: str, now: float) -> None:
+        """Say hello and ask the name; the answer is picked up by VoiceRecognizer."""
+        if self.names is None:
+            self._greet(face, text)
+            return
+        if self.audio.busy in MUSIC:
+            log("face", f"not asking {self.memory.label(face)}'s name: {self.audio.busy} is playing")
+            return
+        if not self.names.asking(face["id"], now):
+            log("face", f"not asking {self.memory.label(face)}'s name yet: "
+                        "waiting for someone else's answer")
+            return
+        log("face", f"asking {self.memory.label(face)}'s name")
+        self.audio.request("ask_name", text)
 
 
 # -----------------------------------------------------------------------------
@@ -606,10 +782,11 @@ class PersonDetector(threading.Thread):
 
     def __init__(self, state: State, confidence: float, absent_seconds: float, fps: float,
                  min_frames: int = 2, verbose: bool = False,
-                 faces: Optional[FaceGreeter] = None,
+                 faces: Optional[FaceGreeter] = None, session: Optional[Session] = None,
                  face_period_present: float = 0.5, face_period_idle: float = 2.0):
         super().__init__(daemon=True, name="camera")
         self.faces = faces
+        self.session = session
         # Faces are checked often while someone is in view (a new face needs
         # two sightings in a row before it's greeted), and occasionally
         # otherwise, in case the person detector misses someone.
@@ -719,6 +896,8 @@ class PersonDetector(threading.Thread):
                 self.present = False
                 self.count = 0
                 log("camera", f"nobody in view for {self.absent_seconds:.0f}s, person left")
+                if self.session is not None:
+                    self.session.close("they left")
                 return
 
         # While someone is present, log changes in how many are in view,
@@ -757,6 +936,37 @@ FLATTERY_EXAMPLES = [
     ("my style", "You're so stylish, the tinsel has started copying your outfit!"),
     ("my kindness", "You're so kind, Santa has moved you to a special nice list he keeps just for you!"),
 ]
+# Requests the word rules in tree_intents.py can't place ("make it look like a
+# fire engine") are classified by the LLM into one command word.
+INTENT_SYSTEM = ("You control a talking Christmas tree. Turn what the person said into one "
+                 "command word from this list: red, green, blue, yellow, orange, purple, white, "
+                 "pink, brown, black (lights off), disco (flashing party colours), phase (slow "
+                 "rainbow), gb (Union Jack), joke, flatter, sing, question (they are asking the "
+                 "tree something or chatting to it), none (not meant for the tree). "
+                 "Reply with the command word only.")
+INTENT_EXAMPLES = [
+    ("make it look like a fire engine", "red"),
+    ("I want the colour of the sea", "blue"),
+    ("go like grass", "green"),
+    ("get the party started", "disco"),
+    ("lights out", "black"),
+    ("make it look like a rainbow", "phase"),
+    ("cheer me up", "joke"),
+    ("say something lovely about me", "flatter"),
+    ("give us a song", "sing"),
+    ("you look lovely today", "question"),
+    ("I'm going to put the kettle on", "none"),
+    ("make it look like the sun", "yellow"),
+]
+INTENT_WORDS = set(SUPPORTED_COLOURS) | {"disco", "phase", "gb", "joke", "flatter", "sing"}
+
+ANSWER_SYSTEM = ("You are a cheerful talking Christmas tree in a family home. Answer in one to "
+                 "three short, friendly sentences that sound natural spoken aloud, with no lists "
+                 "or formatting. If you are not sure of a fact, say so rather than guess. You "
+                 "have no internet connection, so you cannot know the news, the weather, sports "
+                 "results or anything recent: if asked, say so cheerfully instead of making it up.")
+ANSWER_FALLBACK = "Sorry, my brain is a bit frozen right now. Ask me again in a minute."
+
 FLATTERY_TOPICS = ["my laugh", "my intelligence", "my taste in music", "my dancing",
                    "my hair", "my energy", "my cooking", "my sense of humour",
                    "my singing", "my wisdom"]
@@ -789,11 +999,18 @@ class TreeBrain:
         # time) or "llm" (LLM, with a bank joke if its reply isn't usable).
         self.joke_source = joke_source
         self.client = HailoClient(host=host, model=model, timeout=120)
+        # Classifying runs on the voice thread, so it gives up quickly.
+        self.quick = HailoClient(host=host, model=model, timeout=10)
+        self.available = False          # hailo-ollama reachable at startup
         self.model = model
         self.autostart = autostart
         self._server: Optional[subprocess.Popen] = None
         self.previous_jokes: list[str] = []
         self.previous_flattery: list[str] = []
+        # Recent questions and answers, so follow-ups make sense.
+        self._history: list[tuple[str, str]] = []
+        self._history_who: Optional[str] = None
+        self._history_at = 0.0
 
     def _server_up(self) -> bool:
         try:
@@ -802,15 +1019,23 @@ class TreeBrain:
         except Exception:
             return False
 
+    # A hot-update restart hands the hailo-ollama it started to the new process
+    # through this variable, so the new process stops it on the final exit.
+    SERVER_PID_ENV = "XMASTREE_HAILO_OLLAMA_PID"
+
     def ensure_server(self) -> bool:
         """Check that hailo-ollama is running, starting it if allowed."""
+        self.available = self._ensure_server()
+        return self.available
+
+    def _ensure_server(self) -> bool:
         if self._server_up():
             log("llm", f"hailo-ollama is running at {self.client.host} (model {self.model})")
             return True
         exe = shutil.which("hailo-ollama")
         if not (self.autostart and exe):
             log("llm", f"hailo-ollama not reachable at {self.client.host}; "
-                       "joke/flatter will use built-in lines")
+                       "joke/flatter will use built-in lines, questions can't be answered")
             return False
         log("llm", "starting hailo-ollama...")
         self._server = subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -822,7 +1047,16 @@ class TreeBrain:
         log("llm", "hailo-ollama did not start; joke/flatter will use built-in lines")
         return False
 
-    def close(self) -> None:
+    def close(self, keep_server: bool = False) -> None:
+        """Stop the hailo-ollama this tree started. keep_server leaves it running
+        (and the model loaded) for a hot-update restart."""
+        pid = self._server.pid if self._server is not None else None
+        if pid is None and os.environ.get(self.SERVER_PID_ENV, "").isdigit():
+            pid = int(os.environ[self.SERVER_PID_ENV])     # started before a restart
+        if keep_server:
+            if pid is not None:
+                os.environ[self.SERVER_PID_ENV] = str(pid)
+            return
         if self._server is not None:
             self._server.terminate()
             try:
@@ -830,6 +1064,11 @@ class TreeBrain:
             except subprocess.TimeoutExpired:
                 self._server.kill()
             self._server = None
+        elif pid is not None:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
 
     def warm_up(self) -> None:
         """Load the model onto the Hailo now (~10 s), so the first joke is quick."""
@@ -842,20 +1081,69 @@ class TreeBrain:
         except HailoError as e:
             log("llm", f"warm-up failed: {e}")
 
-    def ask(self, messages: list[dict], max_tokens: int = 60) -> Optional[str]:
+    def ask(self, messages: list[dict], max_tokens: int = 60, temperature: float = 0.8,
+            client: Optional[HailoClient] = None, first_line: bool = True,
+            max_words: int = 70) -> Optional[str]:
         """Run a chat on the Hailo; the cleaned reply, or None on failure."""
         log("llm", f"asking {self.model} on the Hailo...")
         t0 = time.perf_counter()
         try:
-            reply = "".join(self.client.chat_stream(
-                messages, options={"temperature": 0.8, "num_predict": max_tokens},
+            reply = "".join((client or self.client).chat_stream(
+                messages, options={"temperature": temperature, "num_predict": max_tokens},
                 keep_alive=self.KEEP_ALIVE))
-        except HailoError as e:
+        except Exception as e:      # HailoError, or a timeout from the quick client
             log("llm", f"failed: {e}")
             return None
-        reply = _clean_reply(reply.split("\n")[0].strip())   # first line only
+        if first_line:
+            reply = reply.strip().split("\n")[0]
+        reply = _clean_reply(reply.strip(), max_words)
         log("llm", f"reply in {time.perf_counter() - t0:.1f}s: {reply}")
         return reply or None
+
+    def classify(self, text: str) -> Optional[tuple[str, str]]:
+        """(command, extra) for a request the word rules couldn't place, or None.
+        "question" comes back as (intents.ASK, text)."""
+        if not self.available:
+            return None
+        reply = self.ask(self._few_shot(INTENT_SYSTEM, INTENT_EXAMPLES, "{topic}", text),
+                         max_tokens=4, temperature=0.0, client=self.quick)
+        word = re.sub(r"[^a-z]", " ", (reply or "").lower()).split()
+        word = word[0] if word else "none"
+        if word in INTENT_WORDS:
+            return word, ""
+        if word == "question":
+            return intents.ASK, text
+        return None
+
+    HISTORY_TURNS = 3          # earlier exchanges shown to the LLM
+    HISTORY_FORGET_S = 300.0   # a conversation idle this long starts afresh
+
+    def answer(self, question: str, name: Optional[str] = None) -> str:
+        """A short spoken answer to a question, or a polite apology.
+
+        News, weather, time, date and the Christmas countdown are answered
+        without the LLM (see tree_intents.local_answer)."""
+        local = intents.local_answer(question)
+        if local:
+            log("llm", "answered without the LLM")
+            return local
+        if not self.available:
+            return ANSWER_FALLBACK
+        now = time.monotonic()
+        if name != self._history_who or now - self._history_at > self.HISTORY_FORGET_S:
+            self._history = []
+            self._history_who = name
+        system = ANSWER_SYSTEM + (f" You are talking to {name}." if name else "")
+        messages = [{"role": "system", "content": system}]
+        for q, a in self._history[-self.HISTORY_TURNS:]:
+            messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+        messages.append({"role": "user", "content": question})
+        reply = self.ask(messages, max_tokens=90, temperature=0.5, first_line=False, max_words=55)
+        if not reply:
+            return ANSWER_FALLBACK
+        self._history.append((question, reply))
+        self._history_at = time.monotonic()
+        return reply
 
     @staticmethod
     def _few_shot(system: str, examples: list[tuple[str, str]], ask: str, topic: str) -> list[dict]:
@@ -1009,20 +1297,31 @@ class AudioController(threading.Thread):
     """
 
     def __init__(self, state: State, speaker: MoonshineSpeaker, brain: TreeBrain,
-                 output: str, music_volume: int = 75):
+                 output: str, music_volume: int = 75, names: Optional[NameQuestion] = None):
         super().__init__(daemon=True, name="audio")
         self.state = state
         self.speaker = speaker
         self.brain = brain
         self.output = output
         self.music_volume = music_volume
-        self.requests: "queue.Queue[tuple[str, str]]" = queue.Queue()
+        self.names = names
+        self.requests: "queue.Queue[tuple[str, str, Optional[str]]]" = queue.Queue()
         self.busy: Optional[str] = None       # kind of audio running now, if any
         self.quiet_since = 0.0                # monotonic time the last audio ended
+        self.last_said = ""                   # for spotting the tree's own voice in the mic
+        self.last_kind: Optional[str] = None  # kind of the last finished request
         self.interrupt = threading.Event()
 
-    def request(self, kind: str, text: str = "") -> None:
-        self.requests.put((kind, text))
+    # Said while a slow reply is being worked out. Quick replies (bank jokes,
+    # the time, "no internet" answers) finish before FILLER_AFTER_S and get none.
+    THINKING = ["Hmm, let me think.", "Ooh, good question. Let me think.",
+                "Let me have a think.", "Hmm, give me a moment."]
+    FILLER_AFTER_S = 1.2
+
+    def request(self, kind: str, text: str = "", name: Optional[str] = None) -> None:
+        """kind: speak, sing, generate, joke, flatter, greet, ask_name or answer.
+        name: who is asking, for answers."""
+        self.requests.put((kind, text, name))
 
     def stop_current(self, reason: str) -> bool:
         """Cut off the song or speech now. Returns False if nothing was playing."""
@@ -1033,23 +1332,49 @@ class AudioController(threading.Thread):
         self.speaker.stop_talking()
         return True
 
-    def _say(self, text: str) -> None:
+    def _think(self, work: Callable[[], str]) -> Optional[str]:
+        """Run `work` (an LLM reply) in the background. If it takes longer than
+        FILLER_AFTER_S, say a "let me think" line while waiting. None if
+        stopped or failed."""
+        result: dict = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                result["text"] = work()
+            except Exception as e:
+                log("llm", f"failed: {e}")
+            finally:
+                done.set()
+
+        threading.Thread(target=run, daemon=True, name="llm-reply").start()
+        if not done.wait(self.FILLER_AFTER_S) and not self.interrupt.is_set():
+            self._say(random.choice(self.THINKING))
+        while not done.wait(0.1):
+            if self.interrupt.is_set() or self.state.stop_event.is_set():
+                return None                   # the reply is dropped when it arrives
+        return result.get("text")
+
+    def _say(self, text: Optional[str]) -> None:
+        if not text:
+            return
         if self.interrupt.is_set():           # stopped while the LLM was thinking
             log("audio", f"not saying (stopped): {text}")
             return
         log("audio", f"saying: {text}")
+        self.last_said = text
         self.speaker.say(text)
 
     def run(self) -> None:
         while not self.state.stop_event.is_set():
             try:
-                kind, text = self.requests.get(timeout=0.5)
+                kind, text, name = self.requests.get(timeout=0.5)
             except queue.Empty:
                 continue
             self.interrupt.clear()
             self.busy = kind
-            display = ("sparkle" if kind in ("sing", "joke", "flatter")
-                       else None if kind == "greet" else "idle")
+            display = ("sparkle" if kind in ("sing", "joke", "flatter", "answer")
+                       else None if kind in ("greet", "ask_name") else "idle")
             self.state.begin_audio(display, kind)
             stops = (self.state.stop_event, self.interrupt)
             try:
@@ -1064,14 +1389,21 @@ class AudioController(threading.Thread):
                     self._say(text or DEFAULT_GENERATE_TEXT)
                 elif kind == "greet":
                     self._say(text)
+                elif kind == "ask_name":
+                    self._say(text)
+                    if self.names is not None and not self.interrupt.is_set():
+                        self.names.listen(time.monotonic())
+                elif kind == "answer":
+                    self._say(self._think(lambda: self.brain.answer(text, name)))
                 elif kind == "joke":
-                    self._say(self.brain.joke())
+                    self._say(self._think(self.brain.joke))
                 elif kind == "flatter":
-                    self._say(self.brain.flattery())
+                    self._say(self._think(self.brain.flattery))
             except Exception as e:
                 log("audio", f"{kind} failed: {e}")
             finally:
                 self.busy = None
+                self.last_kind = kind
                 self.quiet_since = time.monotonic()
                 if not self.state.stop_event.is_set():
                     self.state.end_audio()
@@ -1081,124 +1413,217 @@ class AudioController(threading.Thread):
 # Voice commands (Moonshine STT)
 # -----------------------------------------------------------------------------
 
-AUDIO_COMMANDS = ["speak", "sing", "generate", "joke", "flatter"]
-LIGHT_COMMANDS = ["disco", "phase", "gb"]
-CONTROL_COMMANDS = ["stop"]
-FACE_COMMANDS = ["name", "forget"]   # "my name is <name>", "forget me"
+# Command vocabulary and parsing live in tree_intents.py (reloadable).
 MUSIC = ("speak", "sing")              # audio files: any command interrupts them
-
-# Words Moonshine tends to hear in place of the command words.
-ALIASES = {
-    "jokes": "joke", "tell me a joke": "joke", "tell us a joke": "joke", "tell a joke": "joke",
-    "flattery": "flatter", "flatter me": "flatter",
-    "faze": "phase", "phases": "phase", "say": "generate",
-    "g b": "gb", "gee bee": "gb", "great britain": "gb", "union jack": "gb",
-    "sing a song": "sing", "grey": "white", "gray": "white", "read": "red",
-    "be quiet": "stop", "quiet": "stop", "shush": "stop", "shh": "stop",
-    "enough": "stop", "stop it": "stop", "stop singing": "stop", "shut up": "stop",
-    "my name is": "name", "my name's": "name", "call me": "name",
-    "forget me": "forget", "forget my face": "forget",
-}
-
-WAKE = re.compile(r"\bchristmas\s*(?:tree|trees|three)\b\s*(.*)")
-
-
-def normalise(text: str) -> str:
-    """Lowercase and drop punctuation: Moonshine's casing and punctuation vary."""
-    return " ".join(re.sub(r"[^\w\s']", " ", text.lower()).split())
-
-
-def parse_command(after_wake: str) -> tuple[Optional[str], str]:
-    """'red' -> ('red', ''), 'generate hello there' -> ('generate', 'hello there')."""
-    words = after_wake.split()
-    for n in (4, 3, 2, 1):                       # longest alias first
-        phrase = " ".join(words[:n])
-        if len(words) >= n and phrase in ALIASES:
-            return ALIASES[phrase], " ".join(words[n:])
-    if words and words[0] in SUPPORTED_COLOURS + LIGHT_COMMANDS + AUDIO_COMMANDS + CONTROL_COMMANDS:
-        return words[0], " ".join(words[1:])
-    return None, after_wake
 
 
 class VoiceRecognizer(threading.Thread):
     """
-    Reads finished lines from Moonshine and acts on "christmas tree <command>".
+    Reads finished lines from Moonshine and acts on them.
+
+    Who is listened to:
+      * A recognised, named person in front of the camera (a Session) can
+        talk naturally: "change colour to red", "tell me a joke", "why is
+        the sky blue?". "christmas tree" is optional for them.
+      * Anyone else is ignored, except for "stop", the answer to "what's
+        your name?", and "my name is ...". If they say "christmas tree ..."
+        they are told politely to come and say hello to the camera.
+      * With gating off (--no-gate, or no camera), anyone can give commands
+        after "christmas tree", as in offline_voice_tree.py.
 
     While audio is playing:
-      * "christmas tree stop" (be quiet, shush, enough...) cuts it off.
-      * During the song or speak, any other command also cuts it off, then runs.
-      * While the tree is talking (generate, joke, flatter) only "stop" works,
-        since its own words may contain "Christmas tree".
+      * "stop" (be quiet, shush, enough...) cuts it off.
+      * During the song or speak, a command after "christmas tree" also cuts
+        it off, then runs. Without the wake word only "stop" works, so song
+        lyrics aren't taken as commands.
+      * While the tree is talking only "stop" works, since its own words
+        may sound like a command.
     """
 
     WAKE_MEMORY_S = 4.0   # "Christmas tree." ... "Red." may arrive as two lines
-
-    ECHO_GUARD_S = 1.5    # lines finishing this soon after the tree spoke are probably its own voice
+    ECHO_GUARD_S = 1.5    # lines this soon after the tree spoke that match its words are its own voice
+    REFUSAL_EVERY_S = 30.0
+    FOLLOW_UP_S = 12.0    # after an answer, anything said is a follow-up question
 
     def __init__(self, state: State, listener: MoonshineListener, audio: AudioController,
-                 memory: Optional[FaceMemory] = None):
+                 memory: Optional[FaceMemory] = None, session: Optional[Session] = None,
+                 names: Optional[NameQuestion] = None, brain: Optional[TreeBrain] = None):
         super().__init__(daemon=True, name="voice")
         self.state = state
         self.listener = listener
         self.audio = audio
         self.memory = memory
+        self.session = session          # None: gating off
+        self.names = names
+        self.brain = brain
         self._woken_at = 0.0
+        self._refused_at = -1e9
 
     def run(self) -> None:
         while not self.state.stop_event.is_set():
             text = self.listener.listen(timeout=0.2)
             if text:
-                self.handle(text)
+                try:
+                    self.handle(text)
+                except Exception as e:      # e.g. a bad hot-updated tree_intents.py
+                    log("voice", f"error handling \"{text}\": {e}")
+
+    # -- one line of speech ------------------------------------------------ #
 
     def handle(self, raw: str) -> None:
-        if self.audio.busy is None and time.monotonic() - self.audio.quiet_since < self.ECHO_GUARD_S:
-            log("voice", f'heard "{raw}" just after the tree spoke (probably its own voice, ignored)')
+        now = time.monotonic()
+        text = intents.normalise(raw)
+        if not text:
             return
-        text = normalise(raw)
-        m = WAKE.search(text)
-        if m:
-            rest = m.group(1)
-        elif time.monotonic() - self._woken_at < self.WAKE_MEMORY_S:
-            rest = text
-        else:
-            busy = f", while {self.audio.busy} plays" if self.audio.busy else ""
-            log("voice", f'heard "{raw}" (no "christmas tree"{busy}, ignored)')
+        busy = self.audio.busy
+        if (busy is None and now - self.audio.quiet_since < self.ECHO_GUARD_S
+                and intents.is_echo(text, self.audio.last_said)):
+            log("voice", f'heard "{raw}" just after the tree spoke (its own voice, ignored)')
             return
-        if not rest:
-            self._woken_at = time.monotonic()
+
+        woke, rest = intents.wake_split(text)
+        explicit = woke or now - self._woken_at < self.WAKE_MEMORY_S
+        if woke and not rest:
+            self._woken_at = now
             log("voice", f'heard "{raw}", waiting for a command...')
             return
-        self._woken_at = 0.0
-        command, extra = parse_command(rest)
-        if command is None:
-            log("voice", f'heard "{raw}", unknown command "{rest}"')
+
+        # The answer to "what's your name?" needs no wake word.
+        asked = self.names.awaiting(now) if self.names else None
+        if asked is not None and busy is None and self._take_name(asked, rest, raw):
             return
-        log("voice", f'heard "{raw}", command: {command}'
-                     + (f' "{extra}"' if extra and command in ("generate", "name") else ""))
-        busy = self.audio.busy
+
+        intent = intents.interpret(rest, explicit, raw)
+        command = intent[0] if intent else None
+        session = self.session.current() if self.session else None
+        gated = self.session is not None
+        talking = busy is not None and busy not in MUSIC
+
         if command == "stop":
-            if not self.audio.stop_current("voice: stop"):
-                log("voice", "nothing playing to stop")
+            self._woken_at = 0.0
+            if explicit or session or not gated or busy in MUSIC:
+                log("voice", f'heard "{raw}", command: stop')
+                if not self.audio.stop_current("voice: stop"):
+                    log("voice", "nothing playing to stop")
             return
-        if busy and busy not in MUSIC:
-            log("voice", f'ignored while the tree is talking ({busy}); say "christmas tree stop" first')
+        if talking:
+            log("voice", f'heard "{raw}" while the tree is talking ({busy}); say "stop" first')
+            return
+        if not explicit and busy in MUSIC:
+            log("voice", f'heard "{raw}" while {busy} plays (say "christmas tree ..." '
+                         "to give a command, or \"stop\")")
+            return
+        if not explicit and session is None:
+            if command == "name" and self._unnamed_recent_face() is not None:
+                pass                     # someone new in view who missed the question
+            else:
+                why = "nobody I know is in view" if gated else 'no "christmas tree"'
+                log("voice", f'heard "{raw}" ({why}, ignored)')
+                return
+        self._woken_at = 0.0
+
+        # Just after the tree answered a question, anything else is a follow-up
+        # ("The news headlines." after "Can you give me the news?").
+        follow_up = (intent is None and session is not None and self.audio.last_kind == "answer"
+                     and now - self.audio.quiet_since < self.FOLLOW_UP_S)
+        if follow_up:
+            intent = (intents.ASK, rest)
+        # Requests the word rules couldn't place go to the LLM.
+        if intent is None and self.brain is not None and (explicit or intents.has_request_cue(rest)):
+            intent = self.brain.classify(rest)
+            if intent:
+                log("llm", f'understood "{rest}" as {intent[0]}')
+        if intent is None and explicit:
+            intent = (intents.ASK, rest)       # "christmas tree, you look lovely": chat
+        if intent is None:
+            log("voice", f'heard "{raw}" (not a request, ignored)')
+            return
+        command, extra = intent
+        log("voice", f'heard "{raw}", command: {command}'
+                     + (f' "{extra}"' if extra and command in ("generate", "name", intents.ASK) else "")
+                     + (f" (from {session['name']})" if session else "")
+                     + (" (follow-up)" if follow_up else ""))
+
+        if gated and session is None and not (command == "name" and self._unnamed_recent_face()):
+            self._refuse()
             return
         if busy:
             self.audio.stop_current(f"voice: {command}")
-        if command in SUPPORTED_COLOURS or command in ("disco", "phase"):
+        if command in intents.COLOURS or command in ("disco", "phase"):
             self.state.set_mode(command, f"voice: {command}")
         elif command == "gb":
             self.state.set_mode("geebee", "voice: gb")
-        elif command in AUDIO_COMMANDS:
+        elif command == intents.ASK:
+            self.audio.request("answer", extra, session["name"] if session else None)
+        elif command in intents.AUDIO_COMMANDS:
             self.audio.request(command, extra if command == "generate" else "")
-        elif command in FACE_COMMANDS:
-            self._face_command(command, extra)
+        elif command in intents.FACE_COMMANDS:
+            self._face_command(command, extra, session)
 
-    def _face_command(self, command: str, extra: str) -> None:
+    def _refuse(self) -> None:
+        now = time.monotonic()
+        log("voice", "ignored: nobody I know is in view")
+        if now - self._refused_at >= self.REFUSAL_EVERY_S:
+            self._refused_at = now
+            self.audio.request("greet", "Sorry, I only take requests from friends I can see. "
+                                        "Come and stand in front of me so I can say hello.")
+
+    # -- names and faces --------------------------------------------------- #
+
+    def _recent_face(self) -> Optional[dict]:
+        return self.memory.recent_face() if self.memory else None
+
+    def _unnamed_recent_face(self) -> Optional[dict]:
+        """A face seen in the last 30 s that has no name yet. Only these can be
+        named outside a session, so nobody can rename or forget someone else."""
+        face = self._recent_face()
+        return face if face is not None and not face.get("name") else None
+
+    def _take_name(self, face_id: int, text: str, raw: str) -> bool:
+        """Handle the answer to "what's your name?". False: not an answer, carry on."""
+        face = self.memory.get(face_id) if self.memory else None
+        if face is None:
+            self.names.done()
+            return False
+        intent = intents.interpret(text, False, raw)
+        if intent and intent[0] == "name":
+            name = intents.extract_name("my name is " + intent[1])
+        else:
+            name = intents.extract_name(text)
+        if name is None:
+            if intent and intent[0] == "stop":
+                self.names.done()
+                return False
+            if not self.names.retried:
+                self.names.retried = True
+                log("face", f'no name in "{raw}"; asking again')
+                self.audio.request("ask_name", "Sorry, I didn't catch that. What's your name?")
+            else:
+                log("face", f'no name in "{raw}"; giving up for now')
+                self.names.done()
+            return True
+        self.names.done()
+        self._set_name(face, name, raw)
+        return True
+
+    def _set_name(self, face: dict, name: str, heard: str) -> None:
+        old = self.memory.label(face)
+        self.memory.set_name(face, name)
+        log("face", f'{old} is now called {name} (heard: "{heard}")')
+        if self.session is not None:
+            self.session.recognised(face, time.monotonic())
+        self.audio.request("greet", f"Lovely to meet you, {name}! Whenever I can see you, "
+                                    "you can ask me to change colour, tell you a joke, "
+                                    "or answer a question.")
+
+    def _face_command(self, command: str, extra: str, session: Optional[dict]) -> None:
         if self.memory is None:
             self.audio.request("greet", "Sorry, my face memory is switched off.")
             return
-        face = self.memory.recent_face()
+        # Gated: the session face, or (to name) an unnamed face just seen.
+        # Not gated: whoever was seen most recently, as before.
+        face = (session or self._unnamed_recent_face() if self.session is not None
+                else self._recent_face())
         if face is None:
             log("face", f"{command}: no face seen in the last 30s")
             self.audio.request("greet", "I can't see you. Stand in front of my camera "
@@ -1207,22 +1632,95 @@ class VoiceRecognizer(threading.Thread):
         if command == "forget":
             log("face", f"forgetting {self.memory.label(face)}")
             self.memory.forget(face)
+            if self.session is not None:
+                self.session.close("face forgotten")
             self.audio.request("greet", "Okay, I've forgotten your face.")
             return
-        # "my name is mal and ..." -> "Mal": up to two words, stop at filler words.
-        words = []
-        for w in extra.split():
-            if w in ("and", "please", "thanks", "thank", "okay", "ok") or len(words) == 2:
-                break
-            words.append(w.strip("'"))
-        if not words:
+        name = intents.extract_name("my name is " + extra)
+        if name is None:
             self.audio.request("greet", "Sorry, I didn't catch your name.")
             return
-        name = " ".join(w.capitalize() for w in words)
-        old = self.memory.label(face)
-        self.memory.set_name(face, name)
-        log("face", f'{old} is now called {name} (heard: "{extra}")')
-        self.audio.request("greet", f"Nice to meet you, {name}! I'll remember you.")
+        self._set_name(face, name, extra)
+
+
+# -----------------------------------------------------------------------------
+# Hot update
+# -----------------------------------------------------------------------------
+
+WATCHED_FILES = ["vision_voice_tree.py", "tree_intents.py", "offline_voice_tree.py",
+                 "moonshine_chat.py", "hailo_chat.py", "tree.py", "led_server.py"]
+RELOADABLE = {"tree_intents.py": "intents"}     # file -> global name of the module
+
+
+class HotUpdater(threading.Thread):
+    """
+    Watches the tree's source files and applies changes while it runs.
+
+    * tree_intents.py: reloaded in place with importlib.reload. The voice
+      thread uses `intents.<name>` everywhere, so the next line heard uses
+      the new rules.
+    * Any other watched file: sets `restart`. main() then shuts everything
+      down cleanly and re-runs this script with the same arguments.
+
+    A changed file is compiled first. If that fails, the change is logged
+    and ignored until the file is saved again.
+    """
+
+    def __init__(self, state: State, restart: threading.Event, period: float = 2.0):
+        super().__init__(daemon=True, name="hot-update")
+        self.state = state
+        self.restart = restart
+        self.period = period
+        self.files = [HERE / f for f in WATCHED_FILES if (HERE / f).exists()]
+        self.mtimes = {p: self._mtime(p) for p in self.files}
+
+    @staticmethod
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    @staticmethod
+    def _compiles(path: Path) -> Optional[str]:
+        """None if the file compiles, else the error."""
+        try:
+            compile(path.read_text(), str(path), "exec")
+            return None
+        except (SyntaxError, ValueError, OSError) as e:
+            return str(e)
+
+    def run(self) -> None:
+        log("update", f"watching {len(self.files)} source files for changes")
+        while not self.state.stop_event.wait(self.period):
+            changed = [p for p in self.files if self._mtime(p) != self.mtimes[p]]
+            if not changed:
+                continue
+            time.sleep(0.5)                          # let the editor finish writing
+            for p in changed:
+                self.mtimes[p] = self._mtime(p)
+            errors = {p.name: err for p in changed if (err := self._compiles(p))}
+            if errors:
+                for name, err in errors.items():
+                    log("update", f"{name} changed but doesn't compile, ignoring it: {err}")
+                continue
+            names = [p.name for p in changed]
+            if all(n in RELOADABLE for n in names):
+                for n in names:
+                    self._reload(n)
+                continue
+            log("update", f"{', '.join(names)} changed: restarting the tree")
+            self.restart.set()
+            return
+
+    @staticmethod
+    def _reload(filename: str) -> None:
+        module = globals()[RELOADABLE[filename]]
+        try:
+            importlib.reload(module)
+            log("update", f"reloaded {filename}")
+        except Exception as e:
+            log("update", f"reloading {filename} failed ({e}); fix it and save again")
 
 
 # -----------------------------------------------------------------------------
@@ -1264,6 +1762,10 @@ def main() -> int:
                    help="File where remembered faces are kept (default: faces.json)")
     p.add_argument("--greet-after", type=float, default=60.0,
                    help="Greet a face again after it has been out of view this long, in seconds (default: 60)")
+    p.add_argument("--no-gate", action="store_true",
+                   help="Take commands from anyone after 'christmas tree', not only from recognised people")
+    p.add_argument("--no-hot-update", action="store_true",
+                   help="Don't reload or restart when the source files change")
     p.add_argument("-v", "--verbose", action="store_true", help="Log detections and faces as they are seen")
     args = p.parse_args()
 
@@ -1295,26 +1797,37 @@ def main() -> int:
 
     listener = MoonshineListener(model=args.stt_model,
                                  on_error=lambda e: log("voice", f"error: {e}"))
-    audio = AudioController(state, speaker, brain, output, music_volume=args.volume)
+    names = NameQuestion()
+    audio = AudioController(state, speaker, brain, output, music_volume=args.volume, names=names)
     memory = greeter = None
+    session = None if args.no_gate else Session()
     models_ok = not args.no_camera and ensure_vision_models()
     if not args.no_camera and not models_ok:
         log("camera", "camera disabled: models unavailable")
     if models_ok and not args.no_faces:
         try:
             memory = FaceMemory(Path(args.face_memory))
-            greeter = FaceGreeter(memory, audio, args.greet_after, verbose=args.verbose)
+            greeter = FaceGreeter(memory, audio, args.greet_after, session=session, names=names,
+                                  verbose=args.verbose)
         except Exception as e:
             memory = greeter = None
             log("face", f"face recognition disabled: {e}")
-    voice = VoiceRecognizer(state, listener, audio, memory)
+    if greeter is None and session is not None:
+        log("session", "no face recognition, so anyone can give commands after 'christmas tree'")
+        session = None
+    voice = VoiceRecognizer(state, listener, audio, memory, session=session, names=names,
+                            brain=brain)
 
-    tree = BufferedTree(RGBXmasTree(brightness=args.brightness))
+    tree = BufferedTree(brightness=args.brightness)
     led = XmasTreeController(tree, state)
     detector = None
     if models_ok:
         detector = PersonDetector(state, args.confidence, args.absent_seconds, args.fps,
-                                  verbose=args.verbose, faces=greeter)
+                                  verbose=args.verbose, faces=greeter, session=session)
+        if session is not None:
+            session.presence = lambda: detector.present
+    restart = threading.Event()
+    updater = None if args.no_hot_update else HotUpdater(state, restart)
 
     print("=" * 64)
     print(f"Speech-to-text : Moonshine {args.stt_model} (CPU)")
@@ -1331,8 +1844,13 @@ def main() -> int:
     print(f"Audio output   : " + ("PipeWire -> ReSpeaker (desktop volume applies)"
                                   if output == PIPEWIRE else f"{output} (direct)"))
     print(f"Volume         : music {args.volume}%, voice {args.voice_volume}%")
-    print(f"Commands       : christmas tree <{'|'.join(SUPPORTED_COLOURS + LIGHT_COMMANDS + AUDIO_COMMANDS + CONTROL_COMMANDS)}>,\n"
-          "                 christmas tree my name is <name>, christmas tree forget me")
+    print(f"Listening to   : " + ("recognised people in view, no wake word needed"
+                                  if session else "anyone, after 'christmas tree'"))
+    print(f"Commands       : natural requests (\"change colour to red\", \"tell me a joke\"),\n"
+          f"                 questions, or christmas tree <{'|'.join(intents.COLOURS + intents.LIGHT_COMMANDS + intents.AUDIO_COMMANDS + intents.CONTROL_COMMANDS)}>,\n"
+          "                 my name is <name>, forget me")
+    print(f"Hot update     : " + ("off" if updater is None else
+                                  "tree_intents.py reloads in place, other changes restart"))
     print("=" * 64)
 
     try:
@@ -1345,22 +1863,27 @@ def main() -> int:
             # Nudge the decoder towards the command vocabulary.
             listener._mic.set_keyterms(["Christmas tree"] + SUPPORTED_COLOURS
                                        + ["disco", "phase", "speak", "sing", "generate",
-                                          "joke", "flatter", "stop", "my name is", "forget me"])
+                                          "joke", "flatter", "stop", "my name is", "forget me",
+                                          "change colour", "rainbow"])
         except Exception as e:
             log("voice", f"keyterm biasing unavailable ({e})")
         log("voice", f"Moonshine {args.stt_model} loaded in {listener.load_seconds:.1f}s, "
                      f"listening on {device_name(listener.device)}")
         voice.start()
-        log("main", f"ready, mode {state.mode}. Say 'christmas tree <command>'. CTRL-C to stop.")
-        while True:
-            time.sleep(1)
+        if updater:
+            updater.start()
+        name_native_threads()
+        log("main", f"ready, mode {state.mode}. CTRL-C to stop.")
+        while not restart.wait(1.0):
+            pass
+        log("main", "restarting for hot update...")
     except KeyboardInterrupt:
         print()
         log("main", "stopping...")
     finally:
         state.stop_event.set()
         audio.stop_current("shutting down")   # cut off speech or music now
-        for t in (voice, audio, detector, led):
+        for t in (voice, audio, detector, led, updater):
             if t is not None and t.is_alive():
                 t.join(timeout=5.0)
                 if t.is_alive():
@@ -1368,12 +1891,16 @@ def main() -> int:
         log("main", "threads stopped")
         listener.stop()
         speaker.close()
-        brain.close()
+        # On a hot-update restart, leave hailo-ollama running with the model loaded.
+        brain.close(keep_server=restart.is_set())
         try:
             tree.close()
         except Exception:
             pass
         log("main", "stopped")
+    if restart.is_set():
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:])
     return 0
 
 
