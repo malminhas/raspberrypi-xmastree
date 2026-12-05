@@ -35,7 +35,7 @@ This document describes the architecture of `vision_voice_tree.py`, the Raspberr
 | Text-to-speech | pyttsx3 / Piper | Moonshine TTS, voice `piper_en_US-lessac-medium` (CPU) |
 | Who can give commands | Anyone, after "christmas tree" | People the camera recognises, in plain speech (`--no-gate`: anyone, after "christmas tree") |
 | Understanding commands | Exact phrase "christmas tree &lt;command&gt;" | `tree_intents.py` rules, then the LLM for vague requests |
-| LLM | GreenPT (cloud) or Ollama, for joke and flatter | `qwen2:1.5b` on the Hailo-10H via `hailo-ollama`: questions, flattery, request classification |
+| LLM | GreenPT (cloud) or Ollama, for joke and flatter | `qwen2.5-instruct:1.5b` on the Hailo-10H via `hailo-ollama`: questions, flattery, request classification |
 | Camera | none | NanoDet-Plus person detection and YuNet + SFace face recognition, both on the CPU with OpenCV |
 | LED output | `RGBXmasTree` in the main process | `BufferedTree` in the main process, frames sent to `led_server.py`, a separate process |
 | Audio output | VLC to ALSA `plughw:X,0` | PipeWire when its default sink is the ReSpeaker, otherwise ALSA `plughw:X,0` |
@@ -110,7 +110,7 @@ flowchart LR
 
     subgraph ext["Other processes and files"]
         ledsrv["led_server.py process<br/>lgpio pin factory,<br/>own GIL"]
-        ollama["hailo-ollama server<br/>localhost:8000<br/>qwen2:1.5b, keep_alive -1"]
+        ollama["hailo-ollama server<br/>localhost:8000<br/>qwen2.5-instruct:1.5b,<br/>keep_alive -1"]
         pw["PipeWire / pulse<br/>(desktop volume)"]
         facesjson[("faces.json")]
         src[("source files<br/>*.py")]
@@ -252,7 +252,7 @@ Moonshine line
 6. **"can you make it look like a fire engine":** a question form asking for a change the rules can't place returns `None`, so the LLM classifies it rather than answering it.
 7. **Questions:** starts with what/why/how/is/can/tell me..., or Moonshine ended it with "?" → `ask`.
 
-`TreeBrain.classify()` asks the LLM few-shot (15 examples) for one word from the command list, `play`, `question` or `none`, with temperature 0 and at most 4 tokens. `play` becomes `spotify`, with the words after play / put on / hear / listen to as the title (`play_after()`), unless "play" means a game ("play outside", "play with", "play football": `llm_play_ok()`). Anything not in the list is treated as "not a request".
+Lines go to the LLM only when `worth_asking_llm()` says so: a request cue or the wake word, and not "play" meaning a game. `TreeBrain.classify()` asks the LLM few-shot (15 examples) for one word from the command list, `play`, `question` or `none`, with temperature 0 and at most 4 tokens. `play` becomes `spotify`, with the words after play / put on / hear / listen to as the title (`play_after()`), unless "play" means a game ("play outside", "play with", "play football": `llm_play_ok()`). Anything not in the list is treated as "not a request".
 
 ---
 
@@ -412,6 +412,7 @@ A restart takes about a minute, mostly reloading Moonshine and the camera, and p
 10. **Embeddings, not photos.** `faces.json` holds only SFace feature vectors, names and visit counts.
 11. **Spotify through the official client and Web API.** Spotify Soloist is the speaker and plays through PipeWire, so it mixes with the tree's voice; the tree only tells Spotify what to play. The tree only tracks music it started: music started from a phone isn't treated as music, so its lyrics aren't filtered.
 12. **Forgiving play rules, short announcements.** Moonshine mangles greetings ("Hightree") and titles ("omadon by michael field"), so the rules accept any lead-in that sounds like a greeting, and the search compares tracks and albums. The tree just says "Playing X by Y."; every request plays something.
+13. **qwen2.5-instruct for the LLM.** Same size as `qwen2:1.5b` (2.4 GB against 1.7 GB on the Hailo's 8 GB) and about 0.5 s slower to classify, but it understood 12 of 20 held-out vague requests against 5. Prompt changes didn't close that gap. Replies are cut at any stray chat token (`<|im_start|>`) so it can't be spoken. Lines where "play" means a game never reach the LLM (`worth_asking_llm()`), because a small model guesses something for them.
 
 ---
 
@@ -424,7 +425,7 @@ A restart takes about a minute, mostly reloading Moonshine and the camera, and p
 | `--volume` | `$VLC_VOLUME` or 75 | Music volume for sing/speak (Spotify follows the desktop volume and the Spotify app) |
 | `--voice-volume` | 100 | Speaking voice volume |
 | `--audio-out` | `auto` | `auto`, `pipewire` or `direct` (ALSA) |
-| `--llm-model`, `--llm-host` | `qwen2:1.5b`, `http://localhost:8000` | hailo-ollama model and URL |
+| `--llm-model`, `--llm-host` | `qwen2.5-instruct:1.5b`, `http://localhost:8000` | hailo-ollama model and URL |
 | `--no-llm-autostart` | off | Don't start hailo-ollama |
 | `--jokes` | `bank` | `bank`, `mix` or `llm` |
 | `--no-camera`, `--no-faces` | off | Disable all vision, or just faces (both also turn off the session gate) |

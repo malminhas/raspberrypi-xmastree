@@ -744,11 +744,11 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 - **It only takes requests from people it knows.** When the camera recognises a face that has a name, the tree starts *listening to* that person, and stops when they leave (5 s with nobody in view). Anyone else is ignored. If a stranger says "christmas tree ...", the tree politely asks them to come and say hello to the camera. "stop" works for everyone. `--no-gate` switches this off: then anyone can give commands, but only after "christmas tree", as in `offline_voice_tree.py`. Without the camera the tree works that way automatically.
 - **Talk to it naturally.** A recognised person doesn't need to say "christmas tree". "change colour to red", "make it go disco", "lights off", "show me the Union Jack" and "tell me a joke" all work. [`tree_intents.py`](tree_intents.py) finds the command in what was said. Everyday chat is ignored: a colour word only counts with a sign that it's a request ("make it red", "red please"), so "I like your red jumper" does nothing. Requests the rules can't place ("make it look like a fire engine", "can you make it the colour of the sea") go to the LLM, which picks a command or says it isn't one. The small LLM gets many of these wrong; the [LLM evals](#0-automated-tests-and-llm-evals) measure how often. The original "christmas tree <command>" phrases still work, and `generate` speaks whatever follows it: "christmas tree generate merry christmas everyone".
 - **It asks new people their name.** A new face is greeted with "Hello! I don't think we've met. Merry Christmas! May I ask what your name is?". For 8 s after asking, the tree takes the next thing it hears as the answer, without the wake word: "Sarah", "I'm Sarah" or "my name is Mary Jane and ...". If it doesn't catch a name it asks once more. The name is saved against that face, the tree replies "Lovely to meet you, Sarah!", and Sarah can give commands straight away and on every later visit. Faces it remembers but has no name for are asked again on their next visit.
-- **Ask it questions.** "why is the sky blue?" and "christmas tree, you look lovely today" go to `qwen2:1.5b` on the Hailo, which answers in a sentence or three and addresses you by name. For 12 s after an answer, anything you say counts as a follow-up, even when it isn't phrased as a question ("tell me more", "the headlines"), and the LLM sees your last three exchanges. If a reply takes longer than 1.2 s, the tree says "Hmm, let me think." while it works. Quick replies get no filler.
+- **Ask it questions.** "why is the sky blue?" and "christmas tree, you look lovely today" go to `qwen2.5-instruct:1.5b` on the Hailo, which answers in a sentence or three and addresses you by name. For 12 s after an answer, anything you say counts as a follow-up, even when it isn't phrased as a question ("tell me more", "the headlines"), and the LLM sees your last three exchanges. If a reply takes longer than 1.2 s, the tree says "Hmm, let me think." while it works. Quick replies get no filler.
 - **Plays Spotify (optional).** "play Fairytale of New York" plays it on the tree's speaker. The Pi is a Spotify Connect speaker running Spotify Soloist, and [`spotify_player.py`](spotify_player.py) controls it (setup in [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md); needs Premium and internet). The tree says only "Playing Fairytale of New York by The Pogues." and the lights sparkle. "can you play ...", "please play ...", "put on ...", "I'd like to hear ..." and "... on Spotify" work too, even after a misheard greeting ("Hightree, please play ..."). If you pause after "I'd like you to play", the next thing you say is taken as the title. Speech recognition often mangles titles and names, so the search looks at both tracks and albums and picks the closest ("omadon by michael field" finds Ommadawn by Mike Oldfield). Gibberish still plays Spotify's nearest match. "play some Christmas music" or just "play" plays a Christmas hits playlist. "stop" pauses it. Without Spotify set up, "play ..." sings the built-in song instead.
 - **Honest about what it can't know.** The LLM runs offline, so it can't know the news or the weather, and a small model will happily make them up. Those questions get a friendly "I don't have an internet connection" instead. The time, the date and "how many sleeps until Christmas?" are answered from the Pi's clock, instantly.
 - **Jokes from a joke bank.** `joke` tells one of 38 proven Christmas puns, instantly, and tells every one before any repeats. `qwen2:1.5b` turned out to be poor at jokes: it gets the question-and-punchline shape right, but the wordplay is missing ("What do you call a mistletoe that has been kissed? A kissy!"). Better prompting fixed the shape but not the humour. `--jokes llm` still asks the LLM, showing it 6 bank jokes as examples each time and telling a bank joke if the reply isn't a usable joke. `--jokes mix` asks the LLM about a quarter of the time.
-- **LLM on the Hailo-10H.** Questions, `flatter` and vague requests use `qwen2:1.5b` through `hailo-ollama`, which the script starts if it isn't already running. The tree loads the model at startup and keeps it loaded, so replies take 1–5 s depending on length. If the LLM can't be reached, the tree says a built-in line instead.
+- **LLM on the Hailo-10H.** Questions, `flatter` and vague requests use `qwen2.5-instruct:1.5b` through `hailo-ollama` (it replaced `qwen2:1.5b`, which understood fewer than half as many vague requests in the [LLM evals](#0-automated-tests-and-llm-evals); `--llm-model qwen2:1.5b` goes back), which the script starts if it isn't already running. The tree loads the model at startup and keeps it loaded, so replies take 1–5 s depending on length. If the LLM can't be reached, the tree says a built-in line instead.
 - **Speech on the CPU with Moonshine.** Speech-to-text uses `small-streaming`, and text-to-speech uses the Piper voice `piper_en_US-lessac-medium`. Vosk, pyttsx3 and a separate Piper install aren't needed.
 - **Voice can interrupt the tree.** "stop" (or "be quiet", "shush", "enough") stops the song, a Spotify track, speech or a slow answer. **During music** (the song, Spotify or `speak`), colours, disco, phase and the Union Jack change the lights without stopping the music and without "christmas tree": "turn blue" just turns the tree blue. Any other command needs "christmas tree" first, and stops the music before it runs ("christmas tree tell me a joke"), so lyrics can't trigger anything but a colour change. While the tree is speaking, only "stop" works. The mic stays on throughout, and the ReSpeaker's echo cancellation keeps most of the tree's own audio out of it.
 - **Camera-triggered disco.** NanoDet-Plus, a small person detector from OpenCV's model collection, runs on the CPU twice a second, about 150 ms of CPU per check. When a person comes into view the tree switches to disco. It spots people from any side, including from behind, which face detection can't. A voice command given while someone is still in view isn't overridden, and a new arrival triggers disco again.
@@ -790,7 +790,7 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
 
 ### Installation
 
-1. Set up the AI HAT+ 2, `hailo-ollama` and a model as described in [AI Acceleration with the Hailo-10H](#ai-acceleration-with-the-hailo-10h-hailo_chatpy).
+1. Set up the AI HAT+ 2 and `hailo-ollama` as described in [AI Acceleration with the Hailo-10H](#ai-acceleration-with-the-hailo-10h-hailo_chatpy), and download the tree's model (2.4 GB): `python hailo_chat.py --pull qwen2.5-instruct:1.5b`.
 2. Install Moonshine as described in [On-Device Speech with Moonshine](#on-device-speech-with-moonshine-moonshine_chatpy).
 3. Connect and test the camera as described in [Setting up the Camera Module 3](#setting-up-the-camera-module-3). `picamera2` comes with Raspberry Pi OS. The virtualenv picks it up because it was created with `--system-site-packages`.
 4. Optional: make the Pi a Spotify Connect speaker with Spotify's official Soloist client, and control it with [`spotify_player.py`](spotify_player.py), as described in [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md). It needs Spotify Premium and internet. The tree picks it up automatically: the startup summary shows `Spotify : logged in, speaker 'Christmas Tree'`, or `off (...)` with the reason.
@@ -869,7 +869,7 @@ python vision_voice_tree.py --voice kokoro_am_santa  # a different Moonshine voi
 | `--volume` | `$VLC_VOLUME`, else `75` | Music volume for `sing` and `speak`, 0–100, relative to the desktop volume. `local.env` may set `VLC_VOLUME`. |
 | `--voice-volume` | `100` | Speaking voice volume (`generate`, `joke`, `flatter`, greetings), 0–100 |
 | `--audio-out` | `auto` | `auto` plays through PipeWire when it's running and its default output is the ReSpeaker, so the desktop volume applies. Otherwise it plays straight to the ReSpeaker. `pipewire` insists on PipeWire; `direct` always plays straight to the ReSpeaker. |
-| `--llm-model`, `--llm-host` | `qwen2:1.5b`, `http://localhost:8000` | `hailo-ollama` model and server |
+| `--llm-model`, `--llm-host` | `qwen2.5-instruct:1.5b`, `http://localhost:8000` | `hailo-ollama` model and server |
 | `--no-llm-autostart` | off | Don't start `hailo-ollama` automatically |
 | `--jokes` | `bank` | Where jokes come from: `bank` (instant, reliably funny), `mix` (mostly the bank, sometimes the LLM) or `llm` (the LLM, with the bank as examples and fallback) |
 | `--no-camera` | off | Turn off the camera (person detection and faces) |
@@ -893,7 +893,7 @@ The first version ran YOLOv8m person detection on the Hailo-10H. The Hailo serve
 - **Slow jokes.** The LLM reloaded for every request, so a joke took 11–15 s.
 - **Fragile shutdown.** Closing HailoRT while the tree was stopping sometimes aborted the program ("Lost communication with the server") or hung it (`HAILO_TIMEOUT`). Twice it left the Hailo unusable ("Device disconnected" in `dmesg`) until the Pi was rebooted.
 
-Now the tree never opens the Hailo itself. It loads the LLM at startup (`[llm] loading qwen2:1.5b onto the Hailo...`, about 10 s). It also asks `hailo-ollama` to keep the model loaded (`keep_alive: -1`): like Ollama, it otherwise appears to unload a model left idle for a few minutes, and the next request then takes about 12 s. After that, LLM replies take 2–3 s.
+Now the tree never opens the Hailo itself. It loads the LLM at startup (`[llm] loading qwen2.5-instruct:1.5b onto the Hailo...`, about 15–20 s). It also asks `hailo-ollama` to keep the model loaded (`keep_alive: -1`): like Ollama, it otherwise appears to unload a model left idle for a few minutes, and the next request then takes about 12 s. After that, LLM replies take 2–3 s.
 
 ### CPU use
 
@@ -932,20 +932,29 @@ pytest                               # both
   - choosing a track, album, artist or playlist, against a fake Spotify.
 
   Every case should pass. When a phrase doesn't work on the tree, add the line from the log (`heard "..."`) as a new case, fix the rules, then run the whole file to make sure nothing else broke.
-- **`test_llm_intents.py`** sends phrases to `qwen2:1.5b` on the Hailo through the same `TreeBrain.classify()` call the tree uses. The tree normally has `hailo-ollama` running already. If it isn't reachable, the evals are skipped; they never start it themselves. There are two groups:
+- **`test_llm_intents.py`** sends phrases to the tree's model (`qwen2.5-instruct:1.5b`) on the Hailo through the same `TreeBrain.classify()` call the tree uses. The tree normally has `hailo-ollama` running already. If it isn't reachable, the evals are skipped; they never start it themselves. There are two groups:
   - **classify:** the LLM on its own, with phrases the rules can't place ("go like a banana", "I need a laugh", "put some Mariah Carey on").
   - **pipeline:** the tree's whole decision for a line, rules first and then the LLM, as the voice thread does it.
 
   A summary at the end lists every phrase with the LLM's answer, the expected answer and the time taken:
   ```
-  ============================ LLM evals (qwen2:1.5b on the Hailo) ============================
-  classify: 13/27 correct (48%), LLM 1.4s on average
-    ok    1.4s  play      (want play          ) hightree please play fairy tale of new york
-    FAIL  1.4s  green     (want yellow        ) go like a banana
-  pipeline: 12/13 correct (92%), LLM 1.4s on average
+  ======================= LLM evals (qwen2.5-instruct:1.5b on the Hailo) =======================
+  classify: 19/27 correct (70%), LLM 1.9s on average
+    ok    1.9s  play      (want play          ) hightree please play fairy tale of new york
+    FAIL  1.6s  green     (want yellow        ) go like a banana
+  pipeline: 12/13 correct (92%), LLM 1.9s on average
     ok   rules  spotify   (want spotify       ) High tree, can you play Omadon by Michael Field, please?
   ```
-  These are evals, not pass/fail tests: a small model gets many of them wrong, so use the score to compare prompt or model changes rather than expecting 100%. Run them after changing the classify prompt (`INTENT_SYSTEM` and `INTENT_EXAMPLES` in `vision_voice_tree.py`) or the model, and compare the scores. `XMASTREE_LLM_MODEL` and `XMASTREE_LLM_HOST` choose a different model or server.
+  These are evals, not pass/fail tests: a small model gets many of them wrong, so use the score to compare prompt or model changes rather than expecting 100%. Run them after changing the classify prompt (`INTENT_SYSTEM` and `INTENT_EXAMPLES` in `vision_voice_tree.py`) or the model, and compare the scores. `XMASTREE_LLM_MODEL` and `XMASTREE_LLM_HOST` choose a different model or server; another model is loaded onto the Hailo in place of the tree's, and the tree reloads its own on its next request.
+
+  Scores so far, with the same prompt (the held-out set is 20 phrases the prompt was never tuned on):
+
+  | Model | Classify | Held-out | Classify time |
+  |---|---|---|---|
+  | `qwen2:1.5b` | 13/27 | 5/20 | 1.4 s |
+  | `qwen2.5-instruct:1.5b` (the tree's default) | 19/27 | 12/20 | 1.9 s |
+
+  Rewording the prompt didn't help `qwen2:1.5b` (11–13/27, 5–6/20); the model was the limit.
 
 #### 1. Check each part on its own
 
