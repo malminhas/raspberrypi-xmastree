@@ -4,8 +4,9 @@ spotify_player.py
 =================
 
 Plays Spotify on the Christmas tree. The Pi is a Spotify Connect speaker
-(raspotify/librespot); this module finds that speaker through the Spotify
-Web API and tells it what to play. Needs Spotify Premium and internet.
+(Spotify Soloist, see INSTALL_SPOTIFY.md); this module finds that speaker
+through the Spotify Web API and tells it what to play. Needs Spotify
+Premium and internet.
 
 Setup (see README):
   1. Create an app at https://developer.spotify.com/dashboard with the
@@ -192,7 +193,7 @@ class SpotifyPlayer:
         device = self.find_device()
         if device is None:
             raise SpotifyError(f"Spotify can't see the speaker called {self.device_name}. "
-                               "Open Spotify on your phone and pick it once.")
+                               "Is Soloist running? Check: systemctl --user status soloist")
         kwargs, description = self._search(request)
         try:
             self._client().start_playback(device_id=device, **kwargs)
@@ -250,14 +251,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 1
         if args.command == "status":
             print("Speaker:", "found" if player.find_device() else
-                  f"not visible (pick '{args.device}' once in the Spotify app)")
+                  f"not visible (is Soloist running? systemctl --user status soloist)")
             print("Now:", player.now_playing() or "nothing")
         elif args.command == "devices":
             devices = player.devices()
             for d in devices:
                 print(f"  {d['name']:<30} {d['type']:<12} {'active' if d.get('is_active') else ''}")
             if not devices:
-                print("  (none: open Spotify somewhere, or start raspotify)")
+                print("  (none: start Soloist with  systemctl --user start soloist)")
         elif args.command == "play":
             print("Playing:", player.play(" ".join(args.request)))
         elif args.command == "pause":
