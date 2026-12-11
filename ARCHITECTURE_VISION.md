@@ -217,7 +217,7 @@ A `Session` records the named face the tree is listening to.
 | No session (gated) | Ignored | Polite refusal ("Sorry, I only take requests from friends I can see..."), at most every 30 s |
 | `--no-gate`, or no face recognition | Ignored | Acted on |
 
-Always allowed: "stop"; the answer to "what's your name?"; and "my name is ..." for a face seen in the last 30 s that has no name yet (someone who missed the question). Renaming a named face and "forget me" need a session, so nobody can rename or delete someone else.
+Always allowed: "stop"; volume requests while music plays; the answer to "what's your name?"; and "my name is ..." for a face seen in the last 30 s that has no name yet (someone who missed the question). Renaming a named face and "forget me" need a session, so nobody can rename or delete someone else.
 
 ---
 
@@ -239,7 +239,7 @@ Moonshine line
 
 `interpret()` returns `(command, extra)` or `None`. First it drops greetings and misheard "tree"s from the start ("Three stop.", "Tree red.", "Hi tree, disco"), and reads plural colours as colours ("yellows"). Then, in order:
 
-1. **Stop and face commands anywhere:** "stop", "be quiet", "stop the music"...; "forget me"; "my name is / call me ...".
+1. **Stop and face commands anywhere:** "stop", "please pause", "stop the music"... (`STOP_REQUEST` must match the whole line); volume requests ("lower the volume", "a bit louder", "volume 40") return `volume` with `up`, `down` or a percentage, also only when the whole line matches, so "play Pump Up the Volume" is still a song; "forget me"; "my name is / call me ...".
 2. **Play requests → `spotify`**, with what to play as `extra` (`play_target()` drops "please", "on Spotify"...):
    - "play X" or "put on X" at the start, after any lead-ins (hi, hey, please, words containing "tree", can you, I'd like to hear...);
    - "can/could/would/will you (please) play X", "I'd like you to / I want you to play X" and "please play X" anywhere;
@@ -336,7 +336,8 @@ The microphone stays open during playback, and the ReSpeaker's echo cancellation
 
 - "stop" (or "be quiet", "shush", "enough"...) calls `stop_current()`, which sets the `interrupt` event (checked by `play_file()` and `_think()`) and calls `speaker.stop_talking()`.
 - During music (`MUSIC` = `speak`, `sing`, `spotify`), light commands (colours, disco, phase, gb) need no wake word and don't stop the music: `set_mode(..., now=True)`. Any other command needs "christmas tree" and stops the music before it runs. Other plain speech is ignored before it reaches the LLM, so lyrics can at most change a colour.
-- While the tree is talking, only "stop" works.
+- Volume requests call `change_volume()`, which sets the default PipeWire sink with `pactl` (±15 points, 10-100%). They don't interrupt, and during music need neither the wake word nor a session. With nothing playing the tree says the new level. Without PipeWire they can't work, and the log says so.
+- While the tree is talking, only "stop" and volume requests work.
 - A line finishing within 1.5 s after the tree stops talking is ignored if at least 60% of its words appear in what the tree just said (`is_echo`). Unlike a blanket time guard, a quick reply such as a name still gets through.
 - "Christmas tree." followed within 4 s by "Red." counts as one command.
 
