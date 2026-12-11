@@ -139,6 +139,11 @@ Wants=pipewire.service
 # volume. The API key is stored once with `soloist setup-api-key`, so it isn't
 # in this file. Builds expire 90 days after their build date and then exit
 # with code 10: re-download (see "Keeping Soloist up to date") instead of restarting.
+# At boot this service can start before the Wi-Fi is up and the clock is set.
+# Soloist then fails to log in and keeps running without retrying, so wait
+# until a secure connection to Spotify works, however long that takes.
+ExecStartPre=/bin/sh -c 'until curl -s -o /dev/null --max-time 5 https://api.spotify.com/; do sleep 2; done'
+TimeoutStartSec=infinity
 ExecStart=%h/.local/opt/soloist/soloist --device-name "Christmas Tree" -i 60
 Restart=on-failure
 RestartSec=5
@@ -155,6 +160,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now soloist.service
 systemctl --user status soloist --no-pager -n 20     # active (running)
 ```
+
+The `ExecStartPre` line holds Soloist back until the Pi can reach Spotify. While it waits (for example, with no Wi-Fi), `status` shows `activating (start-pre)`. A `start` or `restart` command waits too. Pressing Ctrl-C is safe: the service keeps waiting in the background.
 
 Soloist runs a small crash reporter alongside it (`soloist --type=crashpad-handler`), which can send crash reports to Spotify.
 
@@ -233,8 +240,8 @@ The stored API key and settings in `~/.local/share/soloist` are kept. `CHANGELOG
 | The Web API says the user isn't registered (403) | That Spotify account isn't in the app's **User Management** list (step 1.5). |
 | **Christmas Tree** disappeared from Spotify | Check `systemctl --user status soloist`. Exit status 10 means the build expired: see [Keeping Soloist up to date](#keeping-soloist-up-to-date). Otherwise restart it with `systemctl --user restart soloist`. |
 | **Christmas Tree** isn't in the phone's device list | Check the service is running. Soloist is signed in to the account that created the API key, so it appears for that account; make sure the phone uses the same account. |
-| `Spotify can't see the speaker called Christmas Tree` (from `spotify_player.py`) | Soloist isn't running, or the names differ: `--device-name` in the service must match `SPOTIFY_DEVICE_NAME` (default "Christmas Tree"). |
-| Soloist starts but complains about the API key | Run `./soloist setup-api-key` again with the key from the [Soloist API Key page](https://developer.spotify.com/dashboard/soloist). The account that created the key must have Premium. |
+| `Spotify can't see the speaker called Christmas Tree` (from `spotify_player.py`) | Soloist isn't running, isn't logged in (see the next row), or the names differ: `--device-name` in the service must match `SPOTIFY_DEVICE_NAME` (default "Christmas Tree"). |
+| `login failed: make sure the API key is valid` in the Soloist log, though the service is `active (running)` | Often not the key: Soloist started before the network was up, and it doesn't retry. Run `systemctl --user restart soloist` and look for `logged in as ...`. If this happens after reboots, check that your service file has the `ExecStartPre` wait from [step 8](#8-run-soloist-as-your-own-service). If a restart doesn't help, run `./soloist setup-api-key` again with the key from the [Soloist API Key page](https://developer.spotify.com/dashboard/soloist). The account that created the key must have Premium. |
 | Playing, but no sound | Check `pactl list short sink-inputs` for Soloist's stream, the desktop volume, and the volume for the device in the Spotify app. `pactl get-default-sink` should be the ReSpeaker. |
 | No sound after the tree or another program grabbed the ReSpeaker | Something is playing straight to the sound card through ALSA instead of PipeWire. Run audio through PipeWire, and keep speakers as user services. |
 
