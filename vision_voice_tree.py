@@ -1289,6 +1289,33 @@ def pipewire_ready() -> tuple[bool, str]:
     return True, sink
 
 
+VOLUME_STEP = 15        # percentage points for "louder" / "quieter"
+VOLUME_MIN = 10         # voice requests never go below this, so the tree isn't muted by accident
+
+
+def change_volume(change: str) -> Optional[int]:
+    """Change the desktop volume (music and voice): "up", "down" or a percentage.
+    Returns the new percentage, or None if PipeWire didn't do it."""
+    try:
+        out = subprocess.run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True,
+                             text=True, timeout=3, env={**os.environ, "LC_ALL": "C"})
+        m = re.search(r"(\d+)%", out.stdout)
+        if out.returncode != 0 or not m:
+            return None
+        current = int(m.group(1))
+        if change == "up":
+            level = max(current, min(100, current + VOLUME_STEP))
+        elif change == "down":
+            level = min(current, max(VOLUME_MIN, current - VOLUME_STEP))
+        else:
+            level = max(VOLUME_MIN, min(100, int(change)))
+        done = subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{level}%"],
+                              capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return level if done.returncode == 0 else None
+
+
 def respeaker_alsa_device() -> str:
     """ALSA `plughw:N,0` for the ReSpeaker's output, or ALSA's default device."""
     for _, name in list_output_devices():
@@ -1541,11 +1568,13 @@ class VoiceRecognizer(threading.Thread):
         after "christmas tree", as in offline_voice_tree.py.
 
     While audio is playing:
-      * "stop" (be quiet, shush, enough...) cuts it off.
+      * "stop" (pause, be quiet, shush, enough...) cuts it off.
+      * "lower the volume", "louder", "volume 40"... change the desktop volume
+        without interrupting.
       * During the song or speak, a command after "christmas tree" also cuts
-        it off, then runs. Without the wake word only "stop" works, so song
-        lyrics aren't taken as commands.
-      * While the tree is talking only "stop" works, since its own words
+        it off, then runs. Without the wake word only "stop", volume and
+        colours work, so song lyrics aren't taken as commands.
+      * While the tree is talking only "stop" and volume work, since its own words
         may sound like a command.
     """
 
@@ -1624,6 +1653,12 @@ class VoiceRecognizer(threading.Thread):
                 if not self.audio.stop_current("voice: stop"):
                     log("voice", "nothing playing to stop")
             return
+        if command == intents.VOLUME and (explicit or session or not gated or busy in MUSIC):
+            # Like "stop", works for anyone during music, and doesn't interrupt it.
+            self._woken_at = 0.0
+            log("voice", f'heard "{raw}", command: volume {intent[1]}')
+            self._volume(intent[1])
+            return
         if talking:
             log("voice", f'heard "{raw}" while the tree is talking ({busy}); say "stop" first')
             return
@@ -1632,7 +1667,7 @@ class VoiceRecognizer(threading.Thread):
         lights = command in intents.COLOURS or command in ("disco", "phase", "gb")
         if not explicit and busy in MUSIC and not lights:
             log("voice", f'heard "{raw}" while {busy} plays (say "christmas tree ..." '
-                         "to give a command, or \"stop\")")
+                         "to give a command, or \"stop\", \"louder\", \"quieter\")")
             return
         if not explicit and session is None:
             if command == "name" and self._unnamed_recent_face() is not None:
@@ -1701,6 +1736,16 @@ class VoiceRecognizer(threading.Thread):
         elif command in intents.FACE_COMMANDS:
             self._face_command(command, extra, session)
 
+    def _volume(self, change: str) -> None:
+        level = change_volume(change) if self.audio.output == PIPEWIRE else None
+        if level is None:
+            log("audio", "couldn't change the volume (it needs PipeWire)")
+        else:
+            log("audio", f"volume now {level}%")
+        if self.audio.busy is None:            # nothing playing to hear the change on
+            self.audio.request("greet", "Sorry, I can't change my volume." if level is None
+                               else f"Volume {level} percent.")
+
     def _refuse(self) -> None:
         now = time.monotonic()
         log("voice", "ignored: nobody I know is in view")
@@ -1727,6 +1772,8 @@ class VoiceRecognizer(threading.Thread):
             self.names.done()
             return False
         intent = intents.interpret(text, False, raw)
+        if intent and intent[0] == intents.VOLUME:
+            return False                 # "louder" isn't a name; keep waiting for one
         if intent and intent[0] == "name":
             name = intents.extract_name("my name is " + intent[1])
         else:
@@ -2025,7 +2072,8 @@ def main() -> int:
             listener._mic.set_keyterms(["Christmas tree"] + SUPPORTED_COLOURS
                                        + ["disco", "phase", "speak", "sing", "generate",
                                           "joke", "flatter", "stop", "my name is", "forget me",
-                                          "change colour", "rainbow"])
+                                          "change colour", "rainbow", "pause", "volume",
+                                          "louder", "quieter"])
         except Exception as e:
             log("voice", f"keyterm biasing unavailable ({e})")
         log("voice", f"Moonshine {args.stt_model} loaded in {listener.load_seconds:.1f}s, "

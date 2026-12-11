@@ -207,9 +207,45 @@ def test_colour_question_is_a_question():
     assert command("what colour is a robin?") == ASK
 
 
-@pytest.mark.parametrize("raw", ["Stop.", "Please stop.", "Three stop.", "be quiet", "stop the music"])
+@pytest.mark.parametrize("raw", ["Stop.", "Please stop.", "Three stop.", "be quiet", "stop the music",
+                                 # from the log, while Spotify played
+                                 "Please pause.", "Pause.", "Ors.",
+                                 "can you pause the music please", "Could you stop playing?",
+                                 "I want you to pause the song", "pause it for a minute",
+                                 "turn the music off", "christmas tree please pause"])
 def test_stop(raw):
     assert heard(raw) == ("stop", "")
+
+
+@pytest.mark.parametrize("raw, change", [
+    # from the log, while Spotify played
+    ("Lower the volume.", "down"),
+    ("I want you to lower the volume.", "down"),
+    ("turn it down", "down"), ("Turn the music down a bit, please.", "down"),
+    ("can you turn down the music", "down"), ("volume down", "down"), ("quieter please", "down"),
+    ("make it a bit quieter", "down"), ("That's too loud!", "down"), ("the music is too loud", "down"),
+    ("christmas tree lower the volume", "down"), ("Hi tree, turn it down.", "down"),
+    ("turn it up", "up"), ("louder", "up"), ("Could you make the music louder?", "up"),
+    ("increase the volume", "up"), ("play it louder", "up"),
+    ("set the volume to 40%", "40"), ("volume fifty", "50"), ("turn it down to twenty percent", "20"),
+    ("volume to 300", "100"),
+])
+def test_volume(raw, change):
+    assert heard(raw) == (intents.VOLUME, change)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("play Pump Up the Volume by MARRS", SPOTIFY),
+    ("can you play Turn It Up", SPOTIFY),
+    ("how do I turn the volume up", ASK),
+    ("the neighbours were louder last night", None),
+    ("I had to turn down the job", None),
+    ("he read the second volume", None),
+    ("turn the lights off", "black"),
+    ("can you stop the rain from falling", ASK),
+])
+def test_not_volume_or_stop(raw, expected):
+    assert command(raw) == expected
 
 
 # --------------------------------------------------------------------------- #

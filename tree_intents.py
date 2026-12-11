@@ -34,6 +34,7 @@ CONTROL_COMMANDS = ["stop"]
 FACE_COMMANDS = ["name", "forget"]
 ASK = "ask"                     # a question or chat for the LLM
 SPOTIFY = "spotify"             # "play <something>": extra is what to play
+VOLUME = "volume"               # extra is "up", "down" or a percentage ("40")
 
 WAKE = re.compile(r"\bchristmas\s*(?:tree|trees|three)\b\s*(.*)")
 
@@ -71,6 +72,64 @@ MODE_PHRASES = [
 STOP_PHRASES = {"stop", "stop it", "stop that", "stop the music", "stop singing", "stop talking",
                 "be quiet", "quiet", "quiet please", "shush", "shh", "enough", "shut up",
                 "that's enough", "pause", "stop please", "please stop"}
+
+# Stop and volume requests have to match the whole line, so chat and lyrics that
+# only mention the volume don't count. Polite words may go in front or behind.
+_LEAD = (r"(?:(?:please|can you|could you|would you|will you|can we|i want you to|i'd like you to|"
+         r"i would like you to|i said|just|now|and|no|so|okay|ok)\s+)*")
+_TAIL = (r"(?:\s+(?:please|now|thanks|thank you|for me|for us|for a (?:bit|moment|minute|second)|"
+         r"a (?:bit|little bit|little|lot|touch)|slightly|more|some more))*")
+_MUSIC = r"(?:(?:the|this|that|your)\s+)?(?:music|song|track|spotify|sound|radio|volume)"
+_IT = rf"(?:{_MUSIC}(?:\s+volume)?|it|that|this|your voice)"
+_BY = r"(?:(?:a|bit|little|lot|touch|much|way|right|even|slightly)\s+)*"
+
+# "please pause", "can you stop the music", "turn the music off".
+STOP_REQUEST = re.compile(
+    rf"{_LEAD}(?:(?:stop|pause)(?:\s+(?:playing|singing|talking))?(?:\s+{_IT})?|"
+    rf"(?:turn|switch)\s+(?:{_MUSIC}\s+off|off\s+{_MUSIC})){_TAIL}")
+# One-word lines Moonshine writes for "pause".
+PAUSE_MISHEARD = {"paws", "ors"}
+
+
+def _volume_pattern(particle: str, verbs: str, louder: str, too: str) -> re.Pattern:
+    """Ways to ask for one direction: "turn it down", "lower the volume",
+    "volume down", "a bit quieter", "that's too loud"."""
+    return re.compile(
+        rf"{_LEAD}(?:"
+        rf"(?:turn|bring|put|take|pump|crank)\s+(?:{_IT}\s+{_BY}{particle}|{particle}\s+{_IT})|"
+        rf"(?:{verbs})\s+{_IT}|"
+        rf"(?:the\s+)?volume\s+{_BY}{particle}|"
+        rf"(?:(?:make|play|sing|speak|talk|have|get)\s+)?(?:{_IT}\s+)?{_BY}(?:{louder})|"
+        rf"(?:(?:it|that|this|{_MUSIC})(?:'s|\s+is)\s+)?{_BY}(?:{too})"
+        rf"){_TAIL}")
+
+
+VOLUME_DOWN = _volume_pattern("down", "lower|reduce|decrease|drop", "quieter|softer|less loud",
+                              "too loud|not so loud")
+VOLUME_UP = _volume_pattern("up", "raise|increase|boost", "louder", "too quiet")
+VOLUME_LEVELS = {"ten": 10, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+                 "seventy": 70, "eighty": 80, "ninety": 90, "a hundred": 100, "one hundred": 100,
+                 "half": 50, "full": 100, "maximum": 100, "max": 100}
+# "set the volume to 40 percent", "volume fifty", "turn it down to 20".
+VOLUME_SET = re.compile(
+    rf"{_LEAD}(?:(?:set|turn|put|change|lower|reduce|raise|increase)\s+)?"
+    rf"(?:(?:the\s+)?(?:(?:music|spotify)\s+)?volume(?:\s+(?:up|down))?(?:\s+(?:to|at))?|"
+    rf"{_IT}\s+(?:up|down)\s+to)\s+"
+    rf"(\d{{1,3}}|{'|'.join(VOLUME_LEVELS)})(?:\s+(?:percent|per cent))?{_TAIL}")
+
+
+def volume_change(text: str) -> Optional[str]:
+    """"up", "down" or a percentage if the whole line asks for that, else None."""
+    m = VOLUME_SET.fullmatch(text)
+    if m:
+        return str(min(100, int(VOLUME_LEVELS.get(m.group(1), m.group(1)))))
+    if VOLUME_DOWN.fullmatch(text):
+        return "down"
+    if VOLUME_UP.fullmatch(text):
+        return "up"
+    return None
+
+
 # A sign that a sentence with a colour in it is a request, not chat.
 REQUEST_CUES = re.compile(
     r"\b(?:change|make|turn|set|switch|go|goes|colour|color|colours|colors|lights?|tree|"
@@ -217,8 +276,12 @@ def interpret(text: str, explicit: bool, raw: str = "") -> Optional[tuple[str, s
     short = len(words) <= 3
 
     # Stop and face commands win wherever they appear.
-    if text in STOP_PHRASES or (words[0] in ("stop", "pause") and short):
+    if (text in STOP_PHRASES or text in PAUSE_MISHEARD or STOP_REQUEST.fullmatch(text)
+            or (words[0] in ("stop", "pause") and short)):
         return "stop", ""
+    change = volume_change(text)                 # before play: "play it louder"
+    if change:
+        return VOLUME, change
     if re.search(r"\bforget (?:me|my face|who i am)\b", text):
         return "forget", ""
     m = re.search(r"\b(?:my name is|my name's|call me)\b\s*(.*)", text)
