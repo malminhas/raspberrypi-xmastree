@@ -1,6 +1,6 @@
 # Architecture Documentation: vision_voice_tree.py
 
-This document describes the architecture of `vision_voice_tree.py`, the Raspberry Pi 5 version of the voice-controlled Christmas tree. It adds Moonshine speech, an LLM on the AI HAT+ 2 (Hailo-10H) and CPU camera vision to the LED animations of the offline Vosk tree. The tree only takes requests from people it recognises, who can talk to it in plain English. The Vosk tree, `offline_voice_tree.py`, is documented in [ARCHITECTURE_OFFLINE.md](ARCHITECTURE_OFFLINE.md). Installation, testing and troubleshooting are in [README.md](README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera) and [RaspberryPi_AI.md](RaspberryPi_AI.md), Part 5.
+This document describes the architecture of `vision_voice_tree.py`, the Raspberry Pi 5 version of the voice-controlled Christmas tree. It adds Moonshine speech, an LLM on the AI HAT+ 2 (Hailo-10H) and CPU camera vision to the LED animations of the offline Vosk tree. The tree only takes requests from people it recognises, who can talk to it in plain English. The Vosk tree, `offline_voice_tree.py`, is documented in [ARCHITECTURE_OFFLINE.md](ARCHITECTURE_OFFLINE.md). Installation, testing and troubleshooting are in [README.md](../README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera) and [RaspberryPi_AI.md](RaspberryPi_AI.md), Part 5.
 
 ---
 

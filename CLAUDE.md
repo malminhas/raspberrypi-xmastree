@@ -9,7 +9,7 @@ This is a Raspberry Pi Christmas tree controller with three implementations:
 - `my-voice-tree.py`: AWS-based voice control (requires internet, AWS credentials)
 - `offline_voice_tree.py`: Fully offline voice control using Vosk and pyttsx3 (recommended)
 
-The offline version is the primary focus and has full architectural documentation in ARCHITECTURE_OFFLINE.md. The Pi 5 vision tree is documented in ARCHITECTURE_VISION.md.
+The offline version is the primary focus and has full architectural documentation in docs/ARCHITECTURE_OFFLINE.md. The Pi 5 vision tree is documented in docs/ARCHITECTURE_VISION.md.
 
 ## Development Environment Setup
 
@@ -196,11 +196,11 @@ Headless pulseaudio may need configuration (see README troubleshooting).
 
 - `offline_voice_tree.py`: Main application (offline voice control)
 - `my-voice-tree.py`: AWS cloud-based version (expensive)
-- `vision_voice_tree.py`: Pi 5 version: Moonshine STT/TTS, Hailo-10H LLM qwen2.5-instruct:1.5b (only hailo-ollama opens the Hailo; `--llm-model qwen2:1.5b` for the old one), CPU camera vision: NanoDet-Plus person detection triggers disco, YuNet + SFace face recognition greets people, asks new people their name and remembers them in faces.json. Only recognised, named people can give commands, in plain speech without the wake word (`--no-gate` for anyone after "christmas tree"). Answers questions with the LLM. "play X" plays it on Spotify (optional); colours change during music without stopping it or needing the wake word. When a session opens the tree flashes white, and says a short hello if the person was away under `--greet-after`. Face match threshold 0.38, views keep being learned/refreshed. Hot update: reloads tree_intents.py in place, restarts itself (os.execv) when other source files change. See ARCHITECTURE_VISION.md and RaspberryPi_AI.md Part 5
+- `vision_voice_tree.py`: Pi 5 version: Moonshine STT/TTS, Hailo-10H LLM qwen2.5-instruct:1.5b (only hailo-ollama opens the Hailo; `--llm-model qwen2:1.5b` for the old one), CPU camera vision: NanoDet-Plus person detection triggers disco, YuNet + SFace face recognition greets people, asks new people their name and remembers them in faces.json. Only recognised, named people can give commands, in plain speech without the wake word (`--no-gate` for anyone after "christmas tree"). Answers questions with the LLM. "play X" plays it on Spotify (optional); colours change during music without stopping it or needing the wake word. When a session opens the tree flashes white, and says a short hello if the person was away under `--greet-after`. Face match threshold 0.38, views keep being learned/refreshed. Hot update: reloads tree_intents.py in place, restarts itself (os.execv) when other source files change. See docs/ARCHITECTURE_VISION.md and docs/RaspberryPi_AI.md Part 5
 - `tree_intents.py`: Pure text processing for the vision tree (commands, names, questions, local answers for news/weather/time/date, echo check). No hardware; test with `python tree_intents.py "change colour to red"`. Use it as `intents.<name>` so hot reload works
 - `led_server.py`: LED output process for the vision tree. Owns GPIO12/25 and bit-bangs frames received on stdin (75 bytes each), so LED output can't starve the mic callback of the GIL ("input overflow")
 - `spotify_player.py`: Spotify Web API control (spotipy) of the Pi's Spotify Connect speaker "Christmas Tree": `auth` (one-time login, token in .spotify_cache), `status`, `devices`, `play`, `pause`. Credentials come from local.env. The vision tree uses `find()`/`start()`/`is_playing()`/`pause()` for "play ..." voice requests (track/album/artist search tolerant of misheard titles); `--no-spotify` turns it off
-- `INSTALL_SPOTIFY.md`: Spotify setup: developer app, Soloist (Spotify's official headless client, run as a user service through PipeWire, in ~/.local/opt/soloist, never in the repo: no redistribution, builds expire after 90 days)
+- `docs/INSTALL_SPOTIFY.md`: Spotify setup: developer app, Soloist (Spotify's official headless client, run as a user service through PipeWire, in ~/.local/opt/soloist, never in the repo: no redistribution, builds expire after 90 days)
 - `test_tree_intents.py`: pytest unit tests for tree_intents.py and spotify_player.py search (fake Spotify); no hardware. Run after any phrase-recognition change: `pytest test_tree_intents.py`
 - `test_llm_intents.py` + `conftest.py`: LLM evals of TreeBrain.classify() and the rules-then-LLM pipeline against hailo-ollama (skipped if not running), with a summary table: `pytest test_llm_intents.py -v`. Scores, not strict pass/fail (qwen2:1.5b gets many wrong)
 - `my-tree.py`: Simple demo without voice control
@@ -210,8 +210,8 @@ Headless pulseaudio may need configuration (see README troubleshooting).
 - `08-I-Wish-it-Could-be-Christmas-Everyday.mp3`: Song for "sing" command
 - `model/`: Vosk speech recognition model (not in git)
 - `local.env`: AWS credentials (not in git)
-- `ARCHITECTURE_OFFLINE.md`: C4 model documentation for offline_voice_tree.py
-- `ARCHITECTURE_VISION.md`: Architecture of vision_voice_tree.py, with Mermaid system diagram
+- `docs/ARCHITECTURE_OFFLINE.md`: C4 model documentation for offline_voice_tree.py
+- `docs/ARCHITECTURE_VISION.md`: Architecture of vision_voice_tree.py, with Mermaid system diagram
 - `README.md`: Installation instructions and feature comparison
 
 ## Important Implementation Details

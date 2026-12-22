@@ -2,9 +2,9 @@
 
 Notes on setting up a Raspberry Pi 5 for fully local AI: a large language model (LLM) on the **Raspberry Pi AI HAT+ 2 (Hailo-10H)**, plus speech-to-text (STT) and text-to-speech (TTS) with **Moonshine**. It covers what was installed, the problems we hit, and the Python code written for the voice-controlled Christmas tree:
 
-- [`hailo_chat.py`](hailo_chat.py): LLM client for the Hailo-10H
-- [`moonshine_chat.py`](moonshine_chat.py): Moonshine speech-to-text and text-to-speech
-- [`vision_voice_tree.py`](vision_voice_tree.py): the tree that combines both with camera person detection and face recognition on the CPU. People it recognises can talk to it naturally and ask it questions (see [Part 5](#part-5-vision_voice_treepy-voice-llm-and-camera-together))
+- [`hailo_chat.py`](../hailo_chat.py): LLM client for the Hailo-10H
+- [`moonshine_chat.py`](../moonshine_chat.py): Moonshine speech-to-text and text-to-speech
+- [`vision_voice_tree.py`](../vision_voice_tree.py): the tree that combines both with camera person detection and face recognition on the CPU. People it recognises can talk to it naturally and ask it questions (see [Part 5](#part-5-vision_voice_treepy-voice-llm-and-camera-together))
 
 Everything below was set up and measured on the system in [Reference system](#reference-system).
 
@@ -19,11 +19,11 @@ The Pi 5 has two places to run AI models:
 
 | Component | Runs on | Software | Evidence |
 |---|---|---|---|
-| LLM (`qwen2:1.5b`) | **Hailo-10H** | `hailo-ollama` server → [`hailo_chat.py`](hailo_chat.py) | A 93-chunk, 11.8 s reply used **0.05 s** of server CPU and 0.16 s of client CPU |
+| LLM (`qwen2:1.5b`) | **Hailo-10H** | `hailo-ollama` server → [`hailo_chat.py`](../hailo_chat.py) | A 93-chunk, 11.8 s reply used **0.05 s** of server CPU and 0.16 s of client CPU |
 | Person detection (NanoDet-Plus) | **CPU** | OpenCV DNN + `vision_models/object_detection_nanodet_2022nov.onnx` | About **150 ms** of CPU per check (single-threaded), twice a second |
 | Face recognition (YuNet + SFace) | **CPU** | OpenCV `FaceDetectorYN` + `FaceRecognizerSF` | About **150 ms** of CPU per check, twice a second while someone is in view |
-| Speech-to-text | **CPU** | Moonshine (`moonshine-voice`) → [`moonshine_chat.py`](moonshine_chat.py) | Transcribing 10 s of audio took 3.1 s and kept **about 3 of the 4 cores** busy |
-| Text-to-speech | **CPU** | Moonshine (Piper/Kokoro voices) → [`moonshine_chat.py`](moonshine_chat.py) | Synthesizing about 10 s of speech took 2.75 s and kept **about 2.2 cores** busy |
+| Speech-to-text | **CPU** | Moonshine (`moonshine-voice`) → [`moonshine_chat.py`](../moonshine_chat.py) | Transcribing 10 s of audio took 3.1 s and kept **about 3 of the 4 cores** busy |
+| Text-to-speech | **CPU** | Moonshine (Piper/Kokoro voices) → [`moonshine_chat.py`](../moonshine_chat.py) | Synthesizing about 10 s of speech took 2.75 s and kept **about 2.2 cores** busy |
 | Microphone and speaker | ReSpeaker 4 Mic Array (USB) | Mic: `sounddevice` / PortAudio, straight from the device. Speaker: PipeWire, so the desktop volume applies (see [Audio routing](#audio-routing-and-the-desktop-volume)). | |
 | Tree LEDs | **CPU** | gpiozero software SPI on GPIO12/25 (`tree.py`), buffered by `BufferedTree` | At most one frame per animation step (20 a second), only when it changed |
 | Camera | Camera Module 3 (`imx708`, CSI) | `picamera2`, 1280×720 frames | |
@@ -253,7 +253,7 @@ Voices produce 24 kHz audio. The ReSpeaker only plays 16 kHz, so Moonshine conve
 ### Audio routing and the desktop volume
 
 - **The ReSpeaker has no hardware volume control.** Its ALSA mixer only has channel maps, so `alsamixer` can't change the level.
-- **PipeWire's Pro Audio profile has no volume either.** The ReSpeaker was set to it, which is why the desktop slider snapped back to 100%. The **Analog Stereo Output + Analog Surround 5.1 Input** profile adds software volume, and its 6-channel input matches the ReSpeaker's. Commands are in the README's [troubleshooting](README.md#the-desktop-volume-slider-is-stuck-at-100). WirePlumber remembers the profile and default output across reboots.
+- **PipeWire's Pro Audio profile has no volume either.** The ReSpeaker was set to it, which is why the desktop slider snapped back to 100%. The **Analog Stereo Output + Analog Surround 5.1 Input** profile adds software volume, and its 6-channel input matches the ReSpeaker's. Commands are in the README's [troubleshooting](../README.md#the-desktop-volume-slider-is-stuck-at-100). WirePlumber remembers the profile and default output across reboots.
 - **Programs that open the ReSpeaker directly bypass PipeWire**, and the slider doesn't affect them. So `vision_voice_tree.py` plays through PipeWire: the `pulse` device for Moonshine TTS, and VLC's `--aout=pulse` for MP3s.
 - **The microphone is still read directly.** Channel 0 of the ReSpeaker's capture is its processed, echo-cancelled mic. Recording through PipeWire would mix all 6 channels, including the raw mics and the playback reference, so the tree would hear itself. Through PipeWire the mic does sometimes catch the tree's own voice. The tree ignores lines heard within 1.5 s of it finishing speaking.
 - **When the tree is holding the mic open,** PipeWire can't create the ReSpeaker's input, and the ReSpeaker drops out of PortAudio's device list for other programs. Stop the tree before changing profiles.
@@ -345,22 +345,22 @@ Other options:
 
 ## Part 5: `vision_voice_tree.py`, voice, LLM and camera together
 
-[`vision_voice_tree.py`](vision_voice_tree.py) is the tree suggested in the earlier next steps. It builds on `offline_voice_tree.py`, reusing its LED animations and command words:
+[`vision_voice_tree.py`](../vision_voice_tree.py) is the tree suggested in the earlier next steps. It builds on `offline_voice_tree.py`, reusing its LED animations and command words:
 
-- `MoonshineListener` transcribes free speech. [`tree_intents.py`](tree_intents.py) turns it into commands ("change colour to red"), names ("I'm Sarah") or questions. Transcripts are lowercased and stripped of punctuation before matching, and common mishearings such as "Christmas three" are accepted.
+- `MoonshineListener` transcribes free speech. [`tree_intents.py`](../tree_intents.py) turns it into commands ("change colour to red"), names ("I'm Sarah") or questions. Transcripts are lowercased and stripped of punctuation before matching, and common mishearings such as "Christmas three" are accepted.
 - The tree only takes requests from people the camera recognises by name, and they don't need to say "christmas tree". New people are asked their name. `--no-gate` restores the old behaviour: anyone, after "christmas tree".
-- "play Fairytale of New York" plays it on Spotify through [`spotify_player.py`](spotify_player.py) and the Pi's Spotify Connect speaker, Spotify Soloist (optional, see [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md)). Colours can be changed while music plays.
+- "play Fairytale of New York" plays it on Spotify through [`spotify_player.py`](../spotify_player.py) and the Pi's Spotify Connect speaker, Spotify Soloist (optional, see [INSTALL_SPOTIFY.md](INSTALL_SPOTIFY.md)). Colours can be changed while music plays.
 - `MoonshineSpeaker` speaks `generate`, jokes, flattery and greetings. VLC plays the `speak` and `sing` MP3s. Both go through PipeWire when it's running (falling back to the ReSpeaker directly, `plughw:N,0` for VLC).
 - `HailoClient` sends questions to `qwen2.5-instruct:1.5b` (the tree's default since December 2026: it understood more than twice as many vague requests as `qwen2:1.5b` in the LLM evals), with the last few exchanges as context, and classifies requests the rules can't place ("make it look like a fire engine" → red). News, weather, time and date are answered without the LLM, because an offline model would make them up. Jokes come from a bank of 38 proven Christmas puns. Flattery comes from `qwen2:1.5b`, prompted with a few example compliments. With `--jokes llm` it writes jokes too, but `qwen2:1.5b` couldn't manage the wordplay, even with bank jokes as examples.
 - The LLM is loaded at startup and kept loaded (`keep_alive: -1`). Without that, `hailo-ollama` appears to unload a model left idle for a few minutes, like Ollama, and the next request took about 12 s.
 - A `PersonDetector` thread runs NanoDet-Plus on camera frames (CPU) and switches the tree to disco when someone arrives. It also hands frames to `FaceGreeter`, which recognises faces with YuNet + SFace and says hello.
-- LED frames go to [`led_server.py`](led_server.py), a separate process, so the bit-banged LED output can't hold Python's global lock while the microphone needs it (that caused "input overflow").
+- LED frames go to [`led_server.py`](../led_server.py), a separate process, so the bit-banged LED output can't hold Python's global lock while the microphone needs it (that caused "input overflow").
 - The tree watches its own source files: `tree_intents.py` is reloaded in place, and any other change makes it restart itself, keeping `hailo-ollama` loaded.
 - Every change is logged with a timestamp and a tag: `[voice]`, `[session]`, `[mode]`, `[camera]`, `[face]`, `[llm]`, `[audio]`, `[update]` or `[leds]`.
 
 The design is described in [ARCHITECTURE_VISION.md](ARCHITECTURE_VISION.md).
 
-Usage and options are in the [README](README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
+Usage and options are in the [README](../README.md#vision_voice_treepy---ai-hat-2-moonshine-and-camera).
 
 ### Which commands use the AI HAT+ 2
 
@@ -460,7 +460,7 @@ Moonshine speech-to-text still uses up to about 3 cores while someone is speakin
 
 ## Next steps
 
-- ~~Combine `MoonshineListener` → `HailoClient` → `MoonshineSpeaker` into a new voice-controlled tree.~~ Done in [`vision_voice_tree.py`](vision_voice_tree.py), with camera-triggered disco added.
+- ~~Combine `MoonshineListener` → `HailoClient` → `MoonshineSpeaker` into a new voice-controlled tree.~~ Done in [`vision_voice_tree.py`](../vision_voice_tree.py), with camera-triggered disco added.
 - ~~Make jokes near-instant.~~ Done by moving person detection to the CPU, so the LLM stays loaded on the Hailo.
 - ~~Pass free speech to the LLM ("christmas tree, what's your favourite carol?") now that Moonshine captures it.~~ Done: recognised people can ask questions and give requests in plain English.
 - Optionally benchmark Hailo's Whisper Speech2Text against Moonshine.

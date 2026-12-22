@@ -1406,7 +1406,7 @@ python /home/pi/Desktop/CODE/raspberrypi-xmastree/offline_voice_tree.py
 - `greenpt.py` (lines 1-590): GreenPT API client module with model management
 - `ollama.py` (lines 1-590): Ollama API client module with model management
 - `tree.py` (lines 1-174): Hardware driver
-- `README.md`: Installation and usage guide
+- `../README.md`: Installation and usage guide
 - `INSTALL_PIPER.md`: Piper TTS installation instructions
 
 ---

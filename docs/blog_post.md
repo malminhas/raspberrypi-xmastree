@@ -2,7 +2,7 @@
 
 A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/an-ai-christmas-carol) ("From cloud transcription to edge computing in the living room"). Last year's post was structured as Christmas Past, Present and Future. It ended with the tree running on a Pi 5, jokes coming from a cloud LLM (GreenPT), and the argument that AI belongs at the edge. This year the edge got an accelerator.
 
-**[TODO]** marks things only you can fill in. Facts and numbers come from this repo (`RaspberryPi_AI.md`, `README.md`, the git history) and from the build sessions.
+**[TODO]** marks things only you can fill in. Facts and numbers come from this repo (`docs/RaspberryPi_AI.md`, `README.md`, the git history) and from the build sessions.
 
 ---
 

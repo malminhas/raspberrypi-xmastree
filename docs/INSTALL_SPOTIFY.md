@@ -1,6 +1,6 @@
 # Spotify on the Raspberry Pi Christmas Tree
 
-This guide makes the Pi a Spotify Connect speaker called **Christmas Tree**, playing through the ReSpeaker, and lets the tree (or you, from the command line) search Spotify and start playback on it with [`spotify_player.py`](spotify_player.py). Once it's set up, you can say "play Fairytale of New York" to the tree: see [10. Ask the tree](#10-ask-the-tree).
+This guide makes the Pi a Spotify Connect speaker called **Christmas Tree**, playing through the ReSpeaker, and lets the tree (or you, from the command line) search Spotify and start playback on it with [`spotify_player.py`](../spotify_player.py). Once it's set up, you can say "play Fairytale of New York" to the tree: see [10. Ask the tree](#10-ask-the-tree).
 
 The speaker is **[Spotify Soloist](https://developer.spotify.com/documentation/soloist)**, Spotify's official headless Spotify Connect client.
 
