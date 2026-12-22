@@ -68,7 +68,7 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 - Working habits that emerged, and are worth sharing:
   - "Show me the diff before committing", with code and docs as separate commits.
   - "Don't run so many tests." Hardware stress tests have real costs (see section 6).
-  - The flip side: cheap tests without hardware. Every misheard line from the tree's log ("Hi tree, play Ommadawn by Mike Oldfield", heard as "High tree, play Omadon by Michael Field") becomes a pytest case for the speech rules, and the LLM gets scored evals rather than pass/fail tests (section 6d).
+  - The flip side: cheap tests without hardware. Every misheard line from the tree's log ("Hi tree, play Ommadawn by Mike Oldfield") becomes a pytest case for the speech rules, and the LLM gets scored evals rather than pass/fail tests (section 6d).
   - **Hot update**, so changes land without restarting by hand: saving the speech rules reloads them in place, and saving anything else makes the tree restart itself, while the LLM stays loaded on the Hailo.
   - Claude kept a project memory of these preferences between sessions.
 
