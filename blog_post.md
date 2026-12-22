@@ -21,9 +21,11 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 - What's new this year, as a teaser list:
   - a **Raspberry Pi AI HAT+ 2** with a Hailo-10H accelerator, running the LLM locally
   - **Moonshine** for speech in both directions, replacing Vosk and Piper
-  - a **camera**: the tree switches to disco when someone walks up, recognises faces, and greets people by name
+  - a **camera**: the tree switches to disco when someone walks up, recognises faces, greets people by name and asks newcomers who they are
+  - **no more "christmas tree …"**: people it knows just talk to it ("make it red", "why is the sky blue?"), and it answers questions with the local LLM
+  - **"play Fairytale of New York"** puts the song on through Spotify, and the lights keep changing colour while it plays
   - built with **Claude Code running on the Pi itself**, where last year it was Cursor over VNC
-- Hook: the tree now says "Hello again, Mal!" when I walk into the room. It also once greeted me as "Anne Boney" (see section 6).
+- Hook: the tree now says "Hello again, Mal!" when I walk into the room. It also once greeted me as "Anne Boney" (see section 6), and it has filed visitors under the names "Mound" and "Now".
 - **[TODO]** Embed the video of the tree greeting someone and switching to disco.
 
 ## 2. Christmas Past (briefly): last year's loose ends
@@ -40,6 +42,7 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 - The LLM side comes from Hailo's separate GenAI model zoo package, which provides `hailo-ollama`: an Ollama-style server on port 8000.
 - A Wi-Fi anecdote: the 1.7 GB `qwen2:1.5b` model downloaded at 16 KB/s over the Pi's Wi-Fi (−76 dBm, 60% packet loss), which would have taken more than a day. Over Ethernet it took about 4 minutes.
 - Results: on the Hailo, the first token arrives in about 0.3 s once the model is loaded, and generation uses almost no CPU. Last year's local LLM managed about 4 tokens/s on the CPU.
+- The tree later moved from `qwen2:1.5b` to `qwen2.5-instruct:1.5b` (2.4 GB, still well within the Hailo-10H's 8 GB), because it understood far more requests (section 6d). It takes about 15–20 s to load at startup and then stays loaded.
 - **[TODO]** Photo of the HAT on the Pi, and of the stack.
 
 ### 3b. The tree vs the HAT: the soldering adventure
@@ -65,6 +68,8 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 - Working habits that emerged, and are worth sharing:
   - "Show me the diff before committing", with code and docs as separate commits.
   - "Don't run so many tests." Hardware stress tests have real costs (see section 6).
+  - The flip side: cheap tests without hardware. Every misheard line from the tree's log ("Hightree, play Omadon by Michael Field") becomes a pytest case for the speech rules, and the LLM gets scored evals rather than pass/fail tests (section 6d).
+  - **Hot update**, so changes land without restarting by hand: saving the speech rules reloads them in place, and saving anything else makes the tree restart itself, while the LLM stays loaded on the Hailo.
   - Claude kept a project memory of these preferences between sessions.
 
 ## 5. Christmas Present, part 3: building the new tree with Moonshine
@@ -74,33 +79,35 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 - Speed on the Pi 5: `small-streaming` transcribes in about a quarter of real time, and a finished line arrives roughly 250–400 ms after you stop speaking. It all runs on the CPU. Moonshine can't run on the Hailo, because there's no `.hef` build.
 - Small things that made it feel alive:
   - The LEDs sparkle during the song instead of going dark.
-  - **"christmas tree stop"** interrupts the song, and any command during the song stops it and then runs.
+  - **"stop"** (or "please pause", "turn the music off") interrupts the song, and "louder", "quieter" or "volume 40" change the volume without interrupting it.
   - An echo guard, so the tree doesn't obey its own voice.
 - **The PipeWire payoff:** last year's post said PipeWire would have been the better choice. This year the desktop volume slider was stuck at 100%, because the ReSpeaker was on PipeWire's "Pro Audio" profile, which has no volume control. The fix: switch profiles and play through PipeWire, while still reading the mic directly to keep the ReSpeaker's echo cancellation. Audio is still the fiddly bit, just less so.
-- **What the AI HAT actually does in the finished tree.** It's a good moment to be honest about this. After all the work in section 6, the Hailo runs exactly one thing: the LLM. So only commands that need generated text use it. Speech recognition, speech output and all the vision run on the CPU. Worth including as a table:
+- **What the AI HAT actually does in the finished tree.** It's a good moment to be honest about this. After all the work in section 6, the Hailo runs exactly one thing: the LLM. So only requests that need generated text or real understanding use it. Speech recognition, speech output and all the vision run on the CPU. Worth including as a table:
 
-  | Command (after "christmas tree") | What does the work | Runs on |
+  | Request (from someone the tree knows, or after "christmas tree") | What does the work | Runs on |
   |---|---|---|
-  | `flatter` | `qwen2:1.5b` via `hailo-ollama`, prompted with a few example compliments | **AI HAT+ 2 (Hailo-10H)** |
-  | `joke` | The joke bank by default. With `--jokes llm`, `qwen2:1.5b` writes the joke, with 6 bank jokes as examples and a bank joke if its reply isn't usable. With `--jokes mix`, the LLM about a quarter of the time. | CPU by default; **AI HAT+ 2** with `--jokes llm` or `mix` |
-  | colours (`red`, `green`, …), `disco`, `phase`, `gb` | LED animation code | CPU |
-  | `speak`, `sing` | VLC plays an MP3 | CPU |
-  | `generate <words>` | Moonshine text-to-speech | CPU |
-  | `stop` (`be quiet`, `shush`, `enough`) | Stops the audio | CPU |
-  | `my name is <name>`, `forget me` | Updates the face memory | CPU |
-  | *(hearing every command)* | Moonshine speech-to-text | CPU |
+  | Questions ("why is the sky blue?") and follow-ups | `qwen2.5-instruct:1.5b` via `hailo-ollama`, with the last 3 exchanges as context | **AI HAT+ 2 (Hailo-10H)** |
+  | Vague requests ("make it look like a fire engine") | `qwen2.5-instruct:1.5b` picks one command word | **AI HAT+ 2** |
+  | `flatter` ("say something nice about me") | `qwen2.5-instruct:1.5b`, prompted with a few example compliments | **AI HAT+ 2** |
+  | `joke` | The joke bank by default; the LLM with `--jokes llm` or `mix` | CPU by default |
+  | News, weather, time, date, "sleeps until Christmas" | Word rules: an honest "no internet" answer, or the clock | CPU |
+  | Plain requests ("change colour to red", "tell me a joke") | Word rules in `tree_intents.py` | CPU |
+  | "play <song>", "louder", "stop" | Spotify Web API and PipeWire | CPU (and Spotify's servers) |
+  | colours, `disco`, `phase`, `gb` | LED animation code, in its own process | CPU |
+  | Names ("I'm Sarah"), "forget me" | Updates the face memory | CPU |
+  | *(hearing everything)* | Moonshine speech-to-text | CPU |
   | *(walking into view: disco, greetings)* | NanoDet-Plus, YuNet + SFace, Moonshine text-to-speech | CPU |
 
-  - With the default joke bank, **"christmas tree flatter" is the only command that touches the AI HAT.** That's a nice punchline in itself: an AI accelerator under the tree whose main job is paying compliments.
+  - Earlier in the build, with the default joke bank, **"christmas tree flatter" was the only command that touched the AI HAT**: an AI accelerator under the tree whose main job was paying compliments. Now that the tree answers questions and works out vague requests, the Hailo earns its keep, though it still sits idle most of the time.
   - Possible angle: the Hailo is a specialist. It runs `.hef` models brilliantly and almost without CPU, but Moonshine has no Hailo build, the face models installed for it only run on the older Hailo-8L, and it serves one program at a time. Most of the "AI" in an AI Christmas tree still runs on the CPU.
 - **The jokes were terrible.** The local LLM is fast now, but `qwen2:1.5b` can't do puns:
   - "Every Christmas, my reindeer bring me a fat turkey."
   - Even shown proven jokes as examples: "What do you call a mistletoe that has been kissed? A kissy!"
   - Better prompting fixed the *shape* (question, then punchline) but not the *wit*.
-  - The fix: a **joke bank** of 38 proven Christmas puns ("Chess nuts boasting by an open fire!"). The LLM still handles flattery, where daftness is charming.
+  - The fix: a **joke bank** of 38 proven Christmas puns ("Chess nuts boasting by an open fire!"). The LLM still handles flattery, where daftness is charming. (These jokes came from `qwen2:1.5b`. **[TODO]** Is `qwen2.5-instruct` any funnier with `--jokes llm`? One line either way would round this off.)
   - Lesson: a small model on the edge is fast and private, but don't ask it to be funny. Contrast with last year's 27B cloud model.
 
-## 6. Christmas Present, part 4: the camera, and making it cheap enough
+## 6. Christmas Present, part 4: the camera, the CPU budget, and conversation
 
 ### 6a. First attempt: vision on the Hailo
 
@@ -118,9 +125,11 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
   - A bug worth telling: the first version fed the model raw pixels and saw **19 people in my bookshelf**. Book spines make convincing tiny people. The fix was a one-line normalisation, checked against OpenCV's own test photo (one footballer, one ball).
   - A body detector spots you from behind; a face detector can't. That's why both are used.
 - **Face recognition** with OpenCV's YuNet (finds faces) and SFace (fingerprints them):
-  - New faces get "Hello! I don't think we've met…". "christmas tree my name is Mal" teaches it a name, and returning faces get "Hello again, Mal!".
+  - New faces get "Hello! I don't think we've met. Merry Christmas! May I ask what your name is?", and the answer ("Sarah", "I'm Sarah") is stored against that face. Returning faces get "Hello again, Mal!". When it starts listening to someone, the tree flashes white, so you know it's ready.
   - Faces are stored as 128-number fingerprints in a local file, not photos. A short note on privacy and where the data lives, echoing last year's data-sovereignty theme.
   - **The Anne Boney incident:** the tree greeted me as someone called "Anne Boney". Investigation showed it had saved me *twice* (a different angle and light). The duplicate got named through a misheard "my name is…", and the duplicate kept learning from wrong matches. The fix was stricter matching, a plain "Hello there!" on close calls, never saving a face that's "probably someone I know", ignoring tiny faces (including photos on the shelf), and logging every naming with what was heard.
+  - **Then it was too strict.** It stopped recognising me in different light, so the threshold came back down to 0.38 (SFace's own is 0.363), and each face now keeps learning: up to 10 fingerprints, with the oldest learned one replaced as the lighting changes.
+  - **Mishearing names is the weak spot.** Asking a newcomer's name means trusting speech recognition with a word it has never heard. One late-night session left the tree with visitors called "Mound" and "Now", plus two faces it never managed to name. Cleaning up was a hand edit of the faces file. Names are the hardest words for speech-to-text.
   - Greeting speed: check for a face the moment someone arrives, rather than waiting for the next scheduled check.
 
 ### 6c. Making it cheap: 46% to 20% CPU
@@ -134,7 +143,33 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
   - OpenCV's default thread pool spread each check over 4 cores, and the threads mostly waited on each other: about 210 ms of CPU per check, against 150 ms single-threaded.
   - Fix: run OpenCV single-threaded, check people twice a second, and check faces twice a second only while someone is in view.
 - Result: **about 20% of the Pi** with the camera on and nobody talking. Moonshine still uses up to about 3 cores while someone speaks, which is the real cost of free speech recognition.
+- **A sequel: "input overflow".** Later, recognition got garbled and the log filled with `MicTranscriber: input overflow`. The CPU wasn't busy, but Python's global interpreter lock (GIL) was: `py-spy` showed the LED thread holding it **93% of the time**, so the microphone's audio callback couldn't run in time and audio was dropped. The fix moved LED output into its own small process (`led_server.py`, 75 bytes per frame over a pipe) with its own GIL. The tree's GIL samples over 20 s fell from 259 to 14, and the overflows stopped. A good one for Python people: a slow program that isn't CPU-bound.
 - A nice lesson: measure, don't guess. Even the AI guessed wrong first, then measured.
+
+### 6d. Talking to it like a person
+
+- **No wake word for people it knows.** A recognised, named person in view can just talk: "change colour to red", "make it go disco", "lights off". Strangers still need "christmas tree …", and anyone can say "stop". This made the face recognition *useful*, not just a party trick: the face is the wake word.
+- **Rules first, the LLM second.** Word rules handle the obvious requests instantly, and ignore chat ("I like your red jumper" does nothing). Only what the rules can't place goes to the LLM: "make it look like a fire engine" → red.
+- **Questions.** "Why is the sky blue?" goes to the LLM, which answers in a sentence or three, uses your name, and remembers the last three exchanges for follow-ups. If it's slow, the tree says "Hmm, let me think." first.
+- **Honesty about being offline.** A small offline model will happily make up the news and the weather, so those get "I don't have an internet connection". Time, date and "how many sleeps until Christmas?" come from the Pi's clock.
+- **Measuring a small model.** LLM evals on the Hailo, scored rather than pass/fail, made the model choice easy:
+
+  | Model | Vague requests understood | Held-out phrases | Time |
+  |---|---|---|---|
+  | `qwen2:1.5b` | 13/27 | 5/20 | 1.4 s |
+  | `qwen2.5-instruct:1.5b` | 19/27 | 12/20 | 1.9 s |
+
+  Rewording the prompt didn't help the older model; the model was the limit. And it still fails some: "go like a banana" comes out green.
+- A favourite misunderstanding: "the kids want to play outside" was classified as `flatter`. "play" now only goes to the LLM when it isn't about games.
+- **[TODO]** Your favourite exchange with the tree.
+
+### 6e. Spotify: the tree as a jukebox
+
+- "play Fairytale of New York", "can you play …", "… on Spotify" plays it on the tree's speaker, which appears in Spotify as a Spotify Connect device called "Christmas Tree".
+- The road there: `librespot` (the open-source client) no longer gets audio keys from Spotify, so it connected but played silence. The tree now uses **Spotify Soloist**, Spotify's official headless client, run as a background service through PipeWire. It wouldn't log in at boot until it was made to wait for the network.
+- Search copes with misheard titles: "Omadon by Michael Field" finds *Ommadawn* by Mike Oldfield.
+- **Music vs the microphone.** The mic hears the song as well as you, and a lyric mustn't give orders. So during music, only lights, "stop" and volume work without the wake word (a lyric can at worst change a colour). Everything else needs "christmas tree …" again, even from people it knows.
+- The caveat for the edge-AI story: this is the one part of the tree that needs the internet.
 
 ## 7. Christmas Future
 
@@ -143,10 +178,10 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
   - **The hard parts were still hardware and integration:** soldering, reversed power, audio profiles, Hailo drivers, camera cables. AI didn't touch the soldering iron.
   - **Where it went wrong:** confidently wrong diagnoses (the LEDs, not the camera), and overly enthusiastic testing that wedged the Hailo. Where it went right: honest corrections once it measured.
   - **[TODO]** Your verdict: deskilling, or a force multiplier? How much of this would you have finished alone, and in what time?
-- Edge AI revisited: last year the LLM had to go to the cloud. This year the whole tree runs offline: speech, LLM, vision and faces. But a 1.5B model still can't tell a joke, and an 8 GB Pi still has a CPU budget.
+- Edge AI revisited: last year the LLM had to go to the cloud. This year everything that thinks runs offline: speech, LLM, vision and faces. Only Spotify needs the internet, and that's for the music, not the intelligence. But a 1.5B model still can't tell a joke, gets a fair share of requests wrong, and an 8 GB Pi still has a CPU budget.
 - What next:
-  - Pass free speech to the LLM ("christmas tree, what's your favourite carol?").
-  - Try `llama3.2:3b` on the Hailo for jokes (`--jokes llm`).
+  - Try `llama3.2:3b` on the Hailo, for jokes (`--jokes llm`) and the evals.
+  - Better name capture: spell it out, or confirm ("Did you say Mound?").
   - Try the Raspberry Pi AI Camera (IMX500), which would move vision onto the sensor and off the CPU.
   - Hailo's multi-process service, if it ships for the 10H, so the camera and LLM could share the Hailo again.
   - **[TODO]** Anything else on your list.
@@ -154,7 +189,7 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 ## 8. Closing
 
 - A callback to last year's line, "the shape of things to come often arrives in the form of a curiosity", and "that's enough magic for this Christmas".
-- The tree now sees you, knows your name, and tells (bank) jokes, all from a box under the tree with no cloud bill.
+- The tree now sees you, knows your name, listens without being asked to, answers questions and tells (bank) jokes, all from a box under the tree with no cloud bill.
 - Links: the GitHub repo, `RaspberryPi_AI.md` for the full technical notes, and last year's post.
 
 ---
@@ -169,6 +204,9 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 - [ ] Screenshot: a terminal log (`[camera] a person appeared`, `[face] recognised Mal`, `[joke] from the joke bank`)
 - [ ] Diagram: what runs where (CPU vs Hailo). The Mermaid diagram in `RaspberryPi_AI.md` can be reused.
 - [ ] Optional: the bookshelf frame that "contained 19 people"
+- [ ] Video: a newcomer being asked their name, then a question and a follow-up
+- [ ] Video or screenshot: "play Fairytale of New York", then a colour change during the song
+- [ ] Screenshot: the LLM eval summary table from `pytest test_llm_intents.py -v`
 
 ## Numbers worth quoting
 
@@ -183,3 +221,7 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 | Tree CPU before and after tuning | About 46% → about 20% of the Pi |
 | Moonshine `small-streaming` | About 0.25× real time; finished line about 250–400 ms after you stop |
 | Joke bank | 38 jokes, every one told before any repeats |
+| `qwen2.5-instruct:1.5b` load at startup, then replies | About 15–20 s once, then 1–5 s depending on length |
+| LLM evals, `qwen2:1.5b` vs `qwen2.5-instruct:1.5b` | 13/27 vs 19/27 (held-out: 5/20 vs 12/20) |
+| LED thread holding Python's GIL | 93% of the time; GIL samples over 20 s fell from 259 to 14 once LEDs got their own process |
+| Face match threshold | 0.38 (SFace's own: 0.363); up to 10 fingerprints per face |
