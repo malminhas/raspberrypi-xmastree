@@ -31,6 +31,17 @@ A follow-up to last year's [An AI Christmas Carol](https://malm.substack.com/p/a
 ## 2. Christmas Past (briefly): last year's loose ends
 
 - From last year: the 80–90% problem with AI coding, audio routing taking 80% of the effort, and "PipeWire would have been better". That last one pays off this year (section 5).
+- **The timeline: five years of tree code.** This is worth calling out properly, because each stage is a snapshot of how home projects get built. Every stage is still in the repo:
+
+  | When | Script | What it did | How it was built | Lines today |
+  |---|---|---|---|---|
+  | Nov 2021 | `my-tree.py`, on The Pi Hut's `tree.py` driver | A simple disco animation on the 25 LEDs | By hand, before AI coding tools | 63 (+ 173 driver) |
+  | Nov–Dec 2021 | `my-voice-tree.py` | Cloud voice control: AWS Transcribe for speech-to-text, Polly for the voice, VLC for songs | By hand | 503 |
+  | Nov–Dec 2025 | `offline_voice_tree.py` | Fully offline voice (Vosk, pyttsx3/Piper), with jokes from a cloud LLM (GreenPT) | With AI: Cursor over VNC (last year's post) | 1,195 |
+  | Nov–Dec 2026 | `vision_voice_tree.py` | Moonshine speech, a local LLM on the AI HAT, camera, faces, conversation, Spotify | With AI: Claude Code on the Pi itself (this post) | 2,117 |
+
+  - The arc: hand-written, then cloud services, then AI-assisted and offline, then AI-built and edge AI. The script grew about 8× from the disco demo to the cloud voice tree, then roughly doubled at each AI-assisted step.
+  - The older scripts weren't left behind: `my-voice-tree.py` was touched up in Dec 2023, again last year (Nov 2025), and once more this year.
 - The hardware has changed: a Pi 5 (8 GB), the same PiHut 3D RGB tree and ReSpeaker mic array, and now the AI HAT+ 2 and a Camera Module 3.
 
 ## 3. Christmas Present, part 1: the hardware
