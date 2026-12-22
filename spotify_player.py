@@ -4,7 +4,7 @@ spotify_player.py
 =================
 
 Plays Spotify on the Christmas tree. The Pi is a Spotify Connect speaker
-(Spotify Soloist, see INSTALL_SPOTIFY.md); this module finds that speaker
+(Spotify Soloist, see docs/INSTALL_SPOTIFY.md); this module finds that speaker
 through the Spotify Web API and tells it what to play. Needs Spotify
 Premium and internet.
 

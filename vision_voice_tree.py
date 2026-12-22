@@ -16,7 +16,7 @@ on-device AI stack:
   context. News, weather, time, date and "how many sleeps until Christmas"
   are answered without it, since it has no internet and would make them up.
 * **Spotify (optional):** "play Fairytale of New York" plays it on the tree's
-  Spotify Connect speaker (Spotify Soloist, see INSTALL_SPOTIFY.md) through
+  Spotify Connect speaker (Spotify Soloist, see docs/INSTALL_SPOTIFY.md) through
   spotify_player.py. Without Spotify, "play ..." sings the built-in song.
 * **Faces:** OpenCV YuNet + SFace on the CPU recognise faces. The tree
   says hello whenever someone turns up and remembers faces in faces.json
