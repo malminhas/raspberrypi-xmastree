@@ -18,6 +18,19 @@ The project includes four main scripts:
 :-------------------------:|:-------------------------:
 [![disco tree](https://media.giphy.com/media/1Q0XQeQE6fUTOgdEQn/giphy-downsized.gif)](https://media.giphy.com/media/1Q0XQeQE6fUTOgdEQn/giphy-downsized-large.gif)  | <a href="https://youtu.be/YopBvuAIyBU"><img src="voice-tree.jpg" alt="voice tree" width="240"/></a>
 
+### How the tree evolved
+
+The four scripts are four generations of the same tree, built over five years, from hand-written code to code built with AI. All four are still in the repo:
+
+| When | Script | What it does | How it was built | Lines |
+|---|---|---|---|---|
+| Nov 2021 | [`my-tree.py`](my-tree.py), on The Pi Hut's [`tree.py`](tree.py) driver | A simple disco animation on the 25 LEDs | By hand, before AI coding tools | 63 (+ 173 driver) |
+| Nov–Dec 2021 | [`my-voice-tree.py`](my-voice-tree.py) | Cloud voice control: AWS Transcribe for speech-to-text, Polly for the voice, VLC for songs | By hand | 503 |
+| Nov–Dec 2025 | [`offline_voice_tree.py`](offline_voice_tree.py) | Fully offline voice (Vosk, pyttsx3/Piper), with jokes from a cloud LLM (GreenPT) | With AI: Cursor over VNC. See [An AI Christmas Carol](https://malm.substack.com/p/an-ai-christmas-carol) | 1,195 |
+| Nov–Dec 2026 | [`vision_voice_tree.py`](vision_voice_tree.py) | Moonshine speech, a local LLM on the AI HAT+ 2, camera, faces, conversation, Spotify | With AI: Claude Code running on the Pi itself. See the [blog post outline](docs/blog_post.md) | 2,117 |
+
+The arc runs from hand-written code, to cloud services, to AI-assisted and offline, to AI-built with the LLM on the Pi itself. The code grew about 8× from the disco demo to the cloud voice tree, then roughly doubled at each AI-assisted step. The older scripts still get small fixes: `my-voice-tree.py` was touched up in Dec 2023, Nov 2025 and Nov 2026.
+
 ## Equipment List
 
 Here's the full set of kit you need to recreate both the disco and voice-controlled trees:
