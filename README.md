@@ -801,6 +801,62 @@ with MoonshineSpeaker() as mouth, MoonshineListener() as ear:
   22:05:40 [session] stopped listening to Mal (they left)
   ```
 
+### System Architecture
+
+How the main pieces fit together. The detailed version, with processes, threads and fallback paths, is in [ARCHITECTURE_VISION.md](docs/ARCHITECTURE_VISION.md).
+
+```mermaid
+flowchart TB
+    mic(["Microphone<br/>(ReSpeaker)"])
+    cam(["Camera"])
+
+    subgraph cpu["Raspberry Pi 5 CPU"]
+        stt["Speech to text<br/>Moonshine"]
+        vision["People and faces<br/>NanoDet-Plus,<br/>YuNet, SFace"]
+        rules["Tree logic<br/>simple rules first"]
+        tts["Text to speech<br/>Moonshine"]
+        pw["Audio output<br/>PipeWire"]
+        led["LED process"]
+    end
+
+    subgraph hat["AI HAT+ 2 (Hailo-10H)"]
+        llm["Local LLM<br/>Qwen2.5 1.5b<br/>via hailo-ollama"]
+    end
+
+    subgraph net["Internet"]
+        spotify["Spotify"]
+    end
+
+    spk(["Speaker"])
+    lights(["Tree LEDs"])
+
+    mic --> stt
+    cam --> vision
+    stt -- "what was said" --> rules
+    vision -- "who is there" --> rules
+    vision -- "disco on arrival" --> led
+    rules <-- "questions,<br/>vague requests" --> llm
+    rules -- "play a song" ---> spotify
+    rules -- "answers, jokes,<br/>greetings" --> tts
+    rules -- "colours, modes" --> led
+    tts ---> pw
+    spotify -- "music" --> pw
+    pw --> spk
+    led --> lights
+
+    classDef io fill:#ffffff,stroke:#334155,stroke-width:2px,color:#0f172a
+    classDef cpuN fill:#dcefe3,stroke:#2f7d4f,stroke-width:2px,color:#0f172a
+    classDef hatN fill:#fde2dd,stroke:#c0392b,stroke-width:2px,color:#0f172a
+    classDef netN fill:#e3e8f4,stroke:#4a5f94,stroke-width:2px,color:#0f172a
+    class mic,cam,spk,lights io
+    class stt,vision,rules,tts,pw,led cpuN
+    class llm hatN
+    class spotify netN
+    style cpu fill:#f4faf6,stroke:#2f7d4f,color:#0f172a
+    style hat fill:#fff6f4,stroke:#c0392b,color:#0f172a
+    style net fill:#f5f7fc,stroke:#4a5f94,color:#0f172a
+```
+
 ### Installation
 
 1. Set up the AI HAT+ 2 and `hailo-ollama` as described in [AI Acceleration with the Hailo-10H](#ai-acceleration-with-the-hailo-10h-hailo_chatpy), and download the tree's model (2.4 GB): `python hailo_chat.py --pull qwen2.5-instruct:1.5b`.
