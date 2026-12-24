@@ -14,3 +14,20 @@ vision_models/
 hailort.*.log
 .spotify_cache
 *~
+
+# macOS
+.DS_Store
+
+# Video and photo media for the 2026 blog post (too large / not source)
+*.mov
+*.MOV
+*.mp4
+docs/substack/
+docs/AI HAT+ 2 with heatsink.png
+docs/AI HAT+ 2 with heatsink-edited.jpg
+docs/FourSolderedWires.png
+docs/FourSolderedWires-edited.jpg
+
+# Exports and local scratch
+The AI Tree That Knows Your Name.pdf
+Claude outputs/
