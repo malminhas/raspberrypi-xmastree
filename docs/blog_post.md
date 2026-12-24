@@ -66,11 +66,11 @@ And another, which isn’t so much a joke as a cry for help:
 
 > Every Christmas, my reindeer bring me a fat turkey.
 
-Better prompting fixed the shape, so that there was at least a question followed by a punchline. It did nothing for the wit. In the end I gave up and supplied a bank of 38 proven Christmas puns of the “chess nuts boasting by an open fire” variety. The tree cycles through each of them before repeating itself. The LLM kept its job on the “flatter” command, where being slightly unhinged is an advantage.
+Better prompting fixed the shape, so that there was at least a question followed by a punchline. In the end I gave up and supplied a bank of 38 proven Christmas puns of the “chess nuts boasting by an open fire” variety. The tree cycles through each of them before repeating itself. The LLM kept its job on the “flatter” command, where being slightly unhinged is an advantage.
 
 ### Giving it eyes
 
-The next idea was to give the tree a camera so that it could switch to disco mode when someone walked in. The obvious plan was to run the person detection on the Hailo alongside the LLM. It was quick too, at 26 milliseconds a frame. Unfortunately the Hailo-10H will only serve one program at a time. The camera and the LLM had to take turns, which meant reloading the LLM for every joke. That took between 11 and 14 seconds.
+The next idea was to give the tree a camera so that it could switch to disco mode when someone walked in. The obvious plan was to run the person detection on the Hailo alongside the LLM. It was quick too, at 26 milliseconds a frame but the Hailo-10H will only serve one master at a time. The camera and the LLM had to take turns, which meant reloading the LLM for every joke. That took between 11 and 14 seconds.
 
 So the vision work moved to the CPU using a small model called [NanoDet-Plus](https://github.com/RangiLyu/nanodet). Face recognition came next. When the tree sees someone new it says hello and asks their name. When it sees them again it greets them by it. The matching took some tuning. Too loose and it mixes people up, too strict and it stops recognising people it knows. The current version sits somewhere in between and keeps learning as the light changes. Names remain the weak spot because they are the hardest words for speech recognition to get right.
 
@@ -90,9 +90,9 @@ The change that made the biggest difference was dropping the wake phrase. If the
 
 Every request goes first to a set of simple rules running on the Pi’s CPU. They handle the obvious ones like colours, jokes and music instantly, and ignore ordinary chat, so “I like your red jumper” does nothing. Only questions and the vaguer requests are passed on to the LLM on the Hailo. Ask the tree to look like a fire engine and it turns red.
 
-It’s far from infallible. I had a set of 27 deliberately vague requests to compare models with. The original Qwen2 model understood 13 of them. Its successor, Qwen2.5, managed 19 and got the job. “Go like a banana” still comes out green, which I suppose depends on the banana.
+The new rebuilt tree is far from infallible. I had a set of 27 deliberately vague requests to compare models with. The original Qwen2 model understood 13 of them. Its successor, Qwen2.5, managed 19 and got the job. “Go like a banana” still comes out green, which I suppose depends on the banana.
 
-Small models are also quite happy to make things up. The tree has no way of knowing today’s news or weather, so it doesn’t get to try. It says that it doesn’t have an internet connection, which is strictly speaking a fib now that it can play Spotify. Questions about the time, or how many sleeps there are until Christmas, are answered from the Pi’s clock.
+Small models are also quite happy to make things up. The tree has no way of knowing today’s news or weather, so it doesn’t get to try. It says that it doesn’t have an internet connection, which is strictly speaking not true now that it can play Spotify. Questions about the time, or how many sleeps there are until Christmas, are answered from the Pi’s clock.
 
 Finally, there’s music. “Play Fairytale of New York” finds the track on Spotify and plays it through the tree’s speaker, and you can carry on changing the lights while it does. Searching by name still isn’t entirely great. Often, the tree doesn’t check what you meant and simply plays the nearest match to whatever it thought it heard. There’s also a catch in that the microphone hears the song as well as you. While music is playing, a lyric can turn the tree blue but it can’t do much else.
 
