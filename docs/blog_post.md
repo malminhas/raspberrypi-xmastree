@@ -4,7 +4,7 @@
 
 A year ago I wrote [An AI Christmas Carol](https://malm.substack.com/p/an-ai-christmas-carol) about rebuilding a small voice-controlled Christmas tree so that it ran offline on a Raspberry Pi 5. The tree could hear and speak without any Internet connectivity but it wasn’t able to run inference at a usable speed. A local large language model (LLM) running on the Pi’s CPU managed around 4 tokens a second, which was too slow for responsive conversation, so the jokes came from an open weight model hosted by [GreenPT](https://greenpt.com/). I signed off by saying that was enough magic for this Christmas.
 
-This year the tree has acquired a dedicated AI accelerator, a camera and a much better pair of ears. It recognises me when I walk into view and says “Hello”. It also answers questions, plays music on request through a Spotify integration and changes colour when asked in plain English. This post explains how. I’ll keep the past/present/future framing borrowed from Dickens last year. I’ll start with a quick look at how the tree has evolved, walk through what changed this year and finish with what it suggests about AI at the edge and coding with AI, two themes I left hanging last time. As before, the post gets a little technical in places. Please feel free to skip those parts.
+This year the tree has acquired a dedicated standalone AI accelerator, a camera and a much better pair of ears. It recognises me when I walk into view and says “Hello”. It also answers questions, plays music on request through a Spotify integration which is the only connection it has to the Internet. It continues to change colour when asked in plain English. This post explains how. I’ll keep the past/present/future framing borrowed from Dickens last year. I’ll start with a quick look at how the tree has evolved, walk through what changed this year and finish with what it suggests about AI at the edge and coding with AI, two themes I left hanging last time. As before, the post gets a little technical in places. Please feel free to skip those parts.
 
 And now, the latest tree in action, greeting someone and switching to disco lighting mode:
 
@@ -56,7 +56,7 @@ There is a downside to that kind of enthusiasm. Claude’s repeated stress tests
 
 Last year’s speech recognition used [Vosk](https://alphacephei.com/vosk/) constrained to a fixed list of phrases. That worked well for phrases like “christmas tree green” but you can’t have a conversation with something that only knows a handful of set expressions. This year I replaced it with [Moonshine](https://github.com/moonshine-ai/moonshine), an open source AI toolkit for developers building real-time voice agents which transcribes free speech on the CPU. Finished sentences arrive between 250 and 400 milliseconds after you stop talking. It handles speech output too with a number of available voices.
 
-Moonshine generates the tree’s voice but something still has to get the sound to the right speaker, which is the part that caused all the trouble last year. This time PipeWire does that job and mostly it just worked. The exception was the desktop volume slider, which was stuck at 100%. It turned out that the ReSpeaker had been assigned a “Pro Audio” profile which has no volume control. Changing the profile fixed it. The microphone still bypasses PipeWire, because reading the ReSpeaker directly keeps its echo cancellation and stops the tree from listening to itself. Linux audio is still Linux audio, but this was an irritation rather than 80% of the project.
+Moonshine generates the tree’s voice but something still has to get the sound to the right speaker, which is the part that caused all the trouble last year. This time PipeWire does that job and mostly it just worked. The exception was the desktop volume slider, which was stuck at 100%. It turned out that the ReSpeaker had been assigned a “Pro Audio” profile which has no volume control. Changing the profile fixed it. The microphone still bypasses PipeWire, because reading the ReSpeaker directly keeps its echo cancellation and stops the tree from listening to itself. Linux audio is still tricky to work with, but it was an irritation rather than 80% of the project this year.
 
 The jokes were another matter. With the LLM running locally I could finally retire the cloud model. The trouble is that a small model can deliver a joke quickly without having any idea what one is. Here’s a genuine example:
 
@@ -100,7 +100,7 @@ Finally, there’s music. “Play Fairytale of New York” finds the track on Sp
 
 The diagram below shows how the main pieces fit together:
 
-![Architecture diagram: the microphone and camera feed speech and face recognition on the Pi 5 CPU, which passes questions to a local LLM on the AI HAT+ 2, song requests to Spotify, and drives the speaker and LEDs](tree_architecture.png)
+![Architecture diagram: the microphone and camera feed speech recognition and face recognition on the Raspberry Pi 5 CPU. The tree logic passes questions and vague requests to a local LLM on the AI HAT+ 2, song requests to Spotify, and drives the speaker and LEDs.](tree_architecture.png)
 
 Here’s a rough breakdown of what is being done where:
 
